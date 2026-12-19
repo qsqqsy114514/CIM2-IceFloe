@@ -330,8 +330,10 @@ void DeployBatch(std::vector<std::string> ips, bool autoMode) {
         std::string local = PickLocalIpForTarget(ip);
         std::string url = "http://" + local + ":" + std::to_string(hp) + "/c";
         urlOf[ip] = url;
-        char tag[8] = {0};
-        std::snprintf(tag, sizeof(tag), "%02x", (unsigned)(GetTickCount() & 0xFF));
+        char tag[16] = {0};
+        std::snprintf(tag, sizeof(tag), "%02x%02x",
+                      (unsigned)(GetTickCount() & 0xFF),
+                      (unsigned)(std::hash<std::string>()(ip) & 0xFF));
         std::string remote = std::string("C:\\Users\\Public\\i") + tag + ".exe";
         remoteOf[ip] = remote;
         std::wstring dlArgs = L"-s -S -L --retry 2 --retry-delay 1 --create-dirs -o \"" +
@@ -360,7 +362,9 @@ void DeployBatch(std::vector<std::string> ips, bool autoMode) {
         }
         for (auto& ip : downloaded) {
             if (FindConn(ip)) continue;
-            std::string runPkt = BuildRun(Utf8ToWide(remoteOf[ip]), L"");
+            // 自动投递不强杀已有客户端（避免重连风暴），手动投递允许 /restart 升级旧版
+            std::string runPkt = BuildRun(Utf8ToWide(remoteOf[ip]),
+                                          autoMode ? L"" : L"/restart");
             for (int k = 0; k < 3; ++k) {
                 SendComd(ip, runPkt);
                 if (k == 0) SendComdMulticast(runPkt);  // 组播兜底对抗单播被过滤
@@ -426,6 +430,36 @@ void MaybeAutoDeploy(const std::string& ip) {
     std::thread(DeployBatch, std::vector<std::string>{ip}, true).detach();
 }
 
+// 旧版客户端升级：下载统一路径的新客户端并带 /restart 运行，
+// 让经 VMware NAT 上报、缺少「本机IP」的旧实例 graceful 退出，新版以真实 IP 上线。
+void UpgradeLegacyClient(const std::string& realIp) {
+    if (!g_autoDeploy.load() || !IsValidIPv4(realIp)) return;
+    if (!PrepareClientFile()) return;
+    EnsureHttpServer();
+    for (int i = 0; i < 100 && g_httpPort.load() == 0; ++i) Sleep(20);
+    uint16_t hp = g_httpPort.load();
+    if (hp == 0) return;
+    std::string url = "http://" + PickLocalIpForTarget(realIp) + ":" +
+                      std::to_string(hp) + "/c";
+    std::wstring remote = L"C:\\Users\\Public\\iFloeUp.exe";
+    std::wstring dlArgs = L"-s -S -L --create-dirs -o \"" + remote +
+                          L"\" \"" + Utf8ToWide(url) + L"\"";
+    std::string dlPkt = BuildRun(L"curl.exe", dlArgs);
+    for (int k = 0; k < 2; ++k) {
+        SendComd(realIp, dlPkt);
+        SendComdMulticast(dlPkt);
+        Sleep(150);
+    }
+    Sleep(1200);
+    std::string runPkt = BuildRun(remote, L"/restart");
+    for (int k = 0; k < 2; ++k) {
+        SendComd(realIp, runPkt);
+        SendComdMulticast(runPkt);
+        Sleep(150);
+    }
+    Log("[主动发现] 已向 " + realIp + " 下发旧版客户端升级（/restart）");
+}
+
 // 一键投递：向极域命令组播频道（224.50.50.42:4988）群发上线指令。
 // 这是极域固定订阅的组播 IP，网内所有学生端都会收到。
 // 默认 curl 直连：下载命令连发 3 次（UDP 冗余），延时 1.5 秒再发运行命令，
@@ -448,47 +482,78 @@ void MulticastDeployShot() {
         Log("一键投递失败：命令 socket 未就绪。");
         return;
     }
-    std::string remote = "C:\\Users\\Public\\iFF.exe";
+    // 只对学生实际所在/极域组播活跃的网卡生成下载地址；
+    // 每块网卡写入不同的远程文件名，避免多个 curl 互相覆盖导致回连 IP 错乱。
     std::vector<std::string> nics;
-    for (auto& n : EnumLocalIPv4()) nics.push_back(n.ip);
+    auto addNic = [&](const std::string& ip) {
+        if (IsValidIPv4(ip) &&
+            std::find(nics.begin(), nics.end(), ip) == nics.end())
+            nics.push_back(ip);
+    };
+    std::set<std::string> localNics;
+    for (auto& n : EnumLocalIPv4()) localNics.insert(n.ip);
+    // 已发现学生所在网卡优先：只给这些网卡生成 URL，避免无关网卡的下载地址
+    // 把客户端回连配置改成学生不可达的 IP。跳过被 NAT 误记为网关 IP 的旧条目。
+    {
+        std::lock_guard<std::mutex> lk(g_stuMu);
+        for (auto& kv : g_students) {
+            std::string net = kv.second.realIp.empty() ? kv.first : kv.second.realIp;
+            if (kv.second.jyOnline && IsValidIPv4(net) && !localNics.count(net))
+                addNic(PickLocalIpForTarget(net));
+        }
+    }
+    if (nics.empty()) {
+        for (auto& ip : JyMulticastNicIps()) addNic(ip);
+        addNic(AutoSelectClassroomNic());
+    }
     if (nics.empty()) nics.push_back(GetLocalIPv4());
+    while (nics.size() > 3) nics.pop_back();
 
-    // 对每块本机网卡都生成一个可达的下载地址，并从所有网卡组播发出。
-    // HTTP 服务按 Host 头动态把客户端回连 IP 写成该网卡地址，因此
-    // 无论学生机挂在 VMnet1 / VMnet8 / 物理网卡，下载与回连都一致可达。
     int totalSent = 0;
     std::string urls;
+    std::vector<std::wstring> remotes;
     for (auto& local : nics) {
         std::string url = "http://" + local + ":" + std::to_string(hp) + "/c";
         urls += (urls.empty() ? "" : "  ") + url;
+        std::string tag = local;
+        for (char& ch : tag) if (ch == '.') ch = '_';
+        std::wstring remote = L"C:\\Users\\Public\\i" +
+                              Utf8ToWide(tag) + L"F.exe";
+        remotes.push_back(remote);
         std::wstring dlArgs = L"-s -S -L --retry 2 --retry-delay 1 --create-dirs -o \"" +
-                              Utf8ToWide(remote) + L"\" \"" + Utf8ToWide(url) + L"\"";
+                              remote + L"\" \"" + Utf8ToWide(url) + L"\"";
         std::string dlPkt = BuildRun(L"curl.exe", dlArgs);
         for (int k = 0; k < 2; ++k) {
             totalSent += SendComdMulticast(dlPkt);
             Sleep(100);
         }
     }
-    std::string runPkt = BuildRun(Utf8ToWide(remote), L"");
     Sleep(1200);   // 等 curl 下载落盘，再发运行命令
-    for (int k = 0; k < 2; ++k) {
-        totalSent += SendComdMulticast(runPkt);
-        Sleep(120);
+    for (auto& remote : remotes) {
+        std::string runPkt = BuildRun(remote, L"/restart");
+        for (int k = 0; k < 2; ++k) {
+            totalSent += SendComdMulticast(runPkt);
+            Sleep(120);
+        }
     }
     // 对已确认下载完成的 IP 精确单播补发运行命令（客户端有单实例保护）
     std::set<std::string> alreadyRun;
-    for (int i = 0; i < 40; ++i) {
-        std::vector<std::string> done;
-        {
-            std::lock_guard<std::mutex> lk(g_downloadedMu);
-            for (auto& ip : g_downloadedIps)
-                if (!alreadyRun.count(ip)) done.push_back(ip);
+    for (auto& remote : remotes) {
+        std::string runPkt = BuildRun(remote, L"/restart");
+        for (int i = 0; i < 20; ++i) {
+            std::vector<std::string> done;
+            {
+                std::lock_guard<std::mutex> lk(g_downloadedMu);
+                for (auto& ip : g_downloadedIps)
+                    if (!alreadyRun.count(ip)) done.push_back(ip);
+            }
+            for (auto& ip : done) {
+                alreadyRun.insert(ip);
+                for (int k = 0; k < 2; ++k) SendComd(ip, runPkt);
+            }
+            if (alreadyRun.size() >= 2 && i > 2) break;
+            Sleep(100);
         }
-        for (auto& ip : done) {
-            alreadyRun.insert(ip);
-            for (int k = 0; k < 2; ++k) SendComd(ip, runPkt);
-        }
-        Sleep(100);
     }
     LogW(std::wstring(totalSent > 0 ? L"[一键投递] 已经 " : L"[一键投递] 发送失败，") +
          std::to_wstring(nics.size()) + L" 块网卡向组播 224.50.50.42:" +

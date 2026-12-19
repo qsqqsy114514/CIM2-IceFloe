@@ -28,6 +28,7 @@
 // ---------------------------------------------------------------------------
 static std::wstring g_chatName;   // 我的聊天室名字（默认 = 计算机名，可改）
 static std::mutex g_chatNameMu;
+static ULONGLONG g_startTick = 0; // 启动时刻（用于 /restart 防重启风暴）
 static void AppendChatText(const std::wstring& text);  // 定义在后面
 
 static std::wstring ChatMyName() {
@@ -815,14 +816,44 @@ static void SelfDestructThread() {
 // ---------------------------------------------------------------------------
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     g_inst = inst;
+    g_startTick = GetTickCount64();
     SetProcessDPIAware();
 
     // 单实例保护：投递时下载命令可能重发多次，若运行命令也被重复执行，
     // 会导致同一台机器多开客户端、彼此抢占服务端会话。这里只允许一个实例。
     HANDLE hSingle = CreateMutexW(nullptr, TRUE, L"CIM2_IceFloe_Client_SingleInstance");
     if (hSingle && GetLastError() == ERROR_ALREADY_EXISTS) {
+        int a0 = 0;
+        LPWSTR* av0 = CommandLineToArgvW(GetCommandLineW(), &a0);
+        bool wantRestart = false;
+        for (int i = 1; i < a0; ++i)
+            if (_wcsicmp(av0[i], L"/restart") == 0) wantRestart = true;
+        if (av0) LocalFree(av0);
+        if (!wantRestart) {
+            CloseHandle(hSingle);
+            return 0;
+        }
+        // 防重启风暴：刚启动 5 秒内的重复 /restart 命令直接忽略，否则多条运行命令
+        // 会让多台实例互相关闭，客户端反复掉线重连。
+        if (GetTickCount64() - g_startTick < 5000) {
+            CloseHandle(hSingle);
+            return 0;
+        }
+        // 重新投递时带 /restart：通知旧实例优雅退出，让新版（含真实 IP 上报）接管。
+        // 旧客户端以随机文件名运行（iXX.exe），按 exe 名匹配不到，必须用窗口类定位。
         CloseHandle(hSingle);
-        return 0;
+        HWND oldUi = FindWindowW(L"IceFloeClient", nullptr);
+        if (oldUi) SendMessageTimeoutW(oldUi, WM_CLOSE, 0, 0,
+                                       SMTO_ABORTIFHUNG, 1500, nullptr);
+        hSingle = nullptr;
+        for (int i = 0; i < 20; ++i) {
+            hSingle = CreateMutexW(nullptr, TRUE, L"CIM2_IceFloe_Client_SingleInstance");
+            if (hSingle && GetLastError() != ERROR_ALREADY_EXISTS) break;
+            if (hSingle) CloseHandle(hSingle);
+            hSingle = nullptr;
+            Sleep(100);
+        }
+        if (!hSingle) return 0;
     }
 
     std::string host;
@@ -830,8 +861,10 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc > 1) {
-        host = WideToUtf8(argv[1]);
-        if (argc > 2) port = _wtoi(argv[2]);
+        if (_wcsicmp(argv[1], L"/restart") != 0) {
+            host = WideToUtf8(argv[1]);
+            if (argc > 2 && _wcsicmp(argv[2], L"/restart") != 0) port = _wtoi(argv[2]);
+        }
     }
     if (argv) LocalFree(argv);
 

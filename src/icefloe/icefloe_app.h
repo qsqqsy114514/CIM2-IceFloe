@@ -186,7 +186,10 @@ struct NicAddr {
 
 struct ClientConn {
     SOCKET sock = INVALID_SOCKET;
-    std::string ip;
+    std::string ip;        // 磁贴身份键（优先使用客户端自报的真实内网 IP）
+    std::string peerIp;    // TCP 对端 IP（VMware NAT 环境下可能是网关 IP）
+    std::string realIp;    // 客户端自报的本机 IP
+    u_short peerPort = 0;
     std::wstring host;
     std::mutex sendMu;
     std::atomic<bool> alive{true};
@@ -213,6 +216,8 @@ struct FileEntry {
 
 struct Student {
     std::string ip;
+    std::string realIp;    // 学生机真实内网 IP（非 NAT 网关 IP）
+    std::string connIp;    // TCP 对端 IP
     std::wstring computer;
     std::wstring user;
     std::string sysinfo;
@@ -254,6 +259,7 @@ void BroadcastRoom(uint8_t flag, const std::wstring& name,
 std::string BuildOpenUrl(const std::wstring& url);
 std::string BuildRun(const std::wstring& path, const std::wstring& args);
 void DeployBatch(std::vector<std::string> ips, bool autoMode);
+void DiscoveryThread();
 LRESULT CALLBACK DeployProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 int Dp(int v);
 void DrawButton(const DRAWITEMSTRUCT* d);
@@ -272,6 +278,8 @@ std::string GetLocalIPv4();
 void HandleFileData(std::shared_ptr<ClientConn> c, const std::string& p);
 void HandleRoomIncoming(std::shared_ptr<ClientConn> conn, const std::string& payload);
 std::string IpLastOctet(const std::string& ip);
+std::string ParseLocalIpFromSysInfo(const std::string& sysinfo);
+std::string TargetNetIp(const std::string& key);
 bool IsSelected(const std::string& ip);
 bool IsValidIPv4(const std::string& ip);
 extern const int JY_PORT;
@@ -284,6 +292,7 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 std::vector<SOCKET> MakeAllMcSocks(const char* group, int port);
 SOCKET MakeComdSock();
 void MaybeAutoDeploy(const std::string& ip);
+void UpgradeLegacyClient(const std::string& realIp);
 void MulticastDeployShot();
 void OpenEscapeWindow();
 void OpenFileWindow();
@@ -326,6 +335,7 @@ LRESULT CALLBACK TutCardProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 LRESULT CALLBACK TutRingProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 std::wstring Utf8ToWide(const std::string& s);
 std::string WideToUtf8(const std::wstring& w);
+std::set<std::string> JyMulticastNicIps();
 extern std::atomic<bool> g_antiCapture;
 extern std::atomic<bool> g_autoDeploy;
 extern HBRUSH g_brushBg;

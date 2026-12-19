@@ -468,7 +468,7 @@ static void DoOpenUrl() {
         auto c = FindConn(ip);
         // 已上线的客户端走 TCP（可靠）；未上线的走极域 COMD 兜底
         if (c && c->Send(MSG_OPEN_URL, payload.data(), payload.size())) ++viaTcp;
-        else { SendComd(ip, comd); ++viaComd; }
+        else { SendComd(TargetNetIp(ip), comd); ++viaComd; }
     }
     LogW(L"已让 " + std::to_wstring(viaTcp + viaComd) + L" 台设备打开网址：" + url +
          L"（客户端 " + std::to_wstring(viaTcp) + L" / 极域 " + std::to_wstring(viaComd) + L"）");
@@ -486,7 +486,7 @@ static void DoRemoteRun() {
     for (auto& ip : ips) {
         auto c = FindConn(ip);
         if (c && c->Send(MSG_RUN, payload.data(), payload.size())) ++viaTcp;
-        else { SendComd(ip, comd); ++viaComd; }
+        else { SendComd(TargetNetIp(ip), comd); ++viaComd; }
     }
     LogW(L"已让 " + std::to_wstring(viaTcp + viaComd) + L" 台设备运行：" + path +
          (args.empty() ? L"" : L" " + args) +

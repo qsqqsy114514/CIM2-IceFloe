@@ -298,11 +298,30 @@ std::string GetSysInfo() {
     ms.dwLength = sizeof(ms);
     GlobalMemoryStatusEx(&ms);
 
+    // 上报本机真实内网 IP：VMware NAT 下服务端看到的是 vmnat 网关 IP，
+    // 必须靠客户端自报才能把每台学生机区分成独立磁贴。
+    char localIp[64] = "0.0.0.0";
+    SOCKET probe = socket(AF_INET, SOCK_DGRAM, 0);
+    if (probe != INVALID_SOCKET) {
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons((u_short)g_port);
+        inet_pton(AF_INET, g_host.c_str(), &dst.sin_addr);
+        if (connect(probe, (const sockaddr*)&dst, sizeof(dst)) == 0) {
+            sockaddr_in src{};
+            int sl = sizeof(src);
+            if (getsockname(probe, (sockaddr*)&src, &sl) == 0)
+                inet_ntop(AF_INET, &src.sin_addr, localIp, sizeof(localIp));
+        }
+        closesocket(probe);
+    }
+
     double gb = 1024.0 * 1024.0 * 1024.0;
     char buf[1024];
     std::snprintf(buf, sizeof(buf),
         "主机名: %s\r\n"
         "用户名: %s\r\n"
+        "本机IP: %s\r\n"
         "系统: Windows %lu.%lu.%lu\r\n"
         "架构: %u 位\r\n"
         "逻辑处理器: %lu\r\n"
@@ -310,6 +329,7 @@ std::string GetSysInfo() {
         "DESKTOP:%s\r\n",
         WideToUtf8(host).c_str(),
         WideToUtf8(user).c_str(),
+        localIp,
         (unsigned long)os.dwMajorVersion, (unsigned long)os.dwMinorVersion,
         (unsigned long)os.dwBuildNumber,
         (unsigned)(sizeof(void*) * 8),

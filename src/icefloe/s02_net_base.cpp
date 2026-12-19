@@ -143,9 +143,30 @@ std::vector<NicAddr> EnumLocalIPv4() {
     return out;
 }
 
+std::string ParseLocalIpFromSysInfo(const std::string& sysinfo) {
+    // 客户端 GetSysInfo() 上报 "本机IP: x.x.x.x"，用于穿透 VMware NAT 还原真实学生 IP
+    size_t p = sysinfo.find("本机IP:");
+    if (p == std::string::npos) return std::string();
+    p += 7;
+    while (p < sysinfo.size() && (sysinfo[p] == ' ' || sysinfo[p] == '\t')) ++p;
+    size_t e = p;
+    while (e < sysinfo.size() && (isdigit((unsigned char)sysinfo[e]) || sysinfo[e] == '.')) ++e;
+    std::string ip = sysinfo.substr(p, e - p);
+    return IsValidIPv4(ip) ? ip : std::string();
+}
+
+std::string TargetNetIp(const std::string& key) {
+    if (IsValidIPv4(key)) return key;
+    std::lock_guard<std::mutex> lk(g_stuMu);
+    auto it = g_students.find(key);
+    if (it != g_students.end() && !it->second.realIp.empty()) return it->second.realIp;
+    return key;
+}
+
 std::string IpLastOctet(const std::string& ip) {
-    size_t p = ip.rfind('.');
-    return p == std::string::npos ? ip : ip.substr(p + 1);
+    std::string net = TargetNetIp(ip);
+    size_t p = net.rfind('.');
+    return p == std::string::npos ? net : net.substr(p + 1);
 }
 static std::string HexToBytes(const char* h) {
     std::string out;
@@ -258,6 +279,7 @@ bool EnsureStudent(const std::string& ip) {
     if (!g_students.count(ip)) {
         Student s;
         s.ip = ip;
+        s.realIp = ip;
         g_students[ip] = s;
         return true;
     }
@@ -305,6 +327,15 @@ std::vector<std::string> SelectedIps() {
 // ---------------------------------------------------------------------------
 std::string PickLocalIpForTarget(const std::string& target) {
     if (!IsValidIPv4(target)) return AutoDetectLocalIPv4();
+    // 优先同 /24 网卡：Windows 路由表在 VMware 多网卡下可能把发往 VMnet8 学生机
+    // 的出口选成 VMnet1 地址（192.168.85.1），导致 HTTP/NAT 链路绕远并合并磁贴。
+    size_t dot = target.rfind('.');
+    std::string tsub = dot == std::string::npos ? target : target.substr(0, dot);
+    for (auto& n : EnumLocalIPv4()) {
+        size_t nd = n.ip.rfind('.');
+        std::string nsub = nd == std::string::npos ? n.ip : n.ip.substr(0, nd);
+        if (nsub == tsub) return n.ip;
+    }
     SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s == INVALID_SOCKET) return AutoDetectLocalIPv4();
     sockaddr_in a{};
@@ -331,7 +362,7 @@ static std::string Subnet3(const std::string& ip) {
 }
 
 // 从 ARP 表找出加入了极域组播（224.50.50.4x）的网卡 IP。
-static std::set<std::string> JyMulticastNicIps() {
+std::set<std::string> JyMulticastNicIps() {
     std::set<std::string> result;
     ULONG sz = 0;
     if (GetIpNetTable(nullptr, &sz, FALSE) != ERROR_INSUFFICIENT_BUFFER || sz == 0)
@@ -368,13 +399,18 @@ static std::set<std::string> JyMulticastNicIps() {
 }
 
 std::string AutoSelectClassroomNic() {
+    std::vector<NicAddr> nics = EnumLocalIPv4();
+    std::set<std::string> localNics;
+    for (auto& n : nics) localNics.insert(n.ip);
     std::vector<std::string> students;
     {
         std::lock_guard<std::mutex> lk(g_stuMu);
         for (auto& kv : g_students)
-            if (kv.second.jyOnline && IsValidIPv4(kv.first)) students.push_back(kv.first);
+            if (kv.second.jyOnline) {
+                std::string net = kv.second.realIp.empty() ? kv.first : kv.second.realIp;
+                if (IsValidIPv4(net) && !localNics.count(net)) students.push_back(net);
+            }
     }
-    std::vector<NicAddr> nics = EnumLocalIPv4();
     if (!students.empty()) {
         std::string routed = PickLocalIpForTarget(students.front());
         std::map<std::string, int> score;

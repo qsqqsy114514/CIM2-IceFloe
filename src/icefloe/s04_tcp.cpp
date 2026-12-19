@@ -36,44 +36,53 @@ int g_port = 6600;
 
 // 前置声明（实现在后面的文件管理 / 聊天室部分）
 
-static void RegisterClient(const std::string& ip, const std::wstring& host,
+// 关键修复：VMware NAT 下所有学生机的 TCP 连接对端 IP 都是 vmnat.exe 的网关地址，
+// 若按 getpeername 的 IP 建表，两台学生机会被合并成一张磁贴。
+// 现在优先用客户端 MSG_HELLO 自报的「本机IP」作为身份键；拿不到时才退回对端 IP，
+// 且同 IP 已有活跃连接时用 ip:port 区分，保证每台机器独立一张磁贴。
+static void RegisterClient(const std::string& key, const std::string& peerIp,
+                           const std::string& realIp, const std::wstring& host,
                            std::shared_ptr<ClientConn> conn) {
     {
         std::lock_guard<std::mutex> lk(g_clientMu);
-        g_clients[ip] = conn;
+        g_clients[key] = conn;
     }
     {
         std::lock_guard<std::mutex> lk(g_stuMu);
-        Student& s = g_students[ip];
-        s.ip = ip;
+        Student& s = g_students[key];
+        s.ip = key;
+        s.realIp = !realIp.empty() ? realIp : peerIp;
+        s.connIp = peerIp;
         s.conn = conn;
         if (!host.empty()) s.computer = host;
         s.jyOnline = true;
     }
     {
-        // 已上线，结束该 IP 的投递状态
+        // 已上线，结束该学生与 NAT 对端的投递状态
         std::lock_guard<std::mutex> lk(g_depMu);
-        g_depInFlight.erase(ip);
+        g_depInFlight.erase(key);
+        g_depInFlight.erase(peerIp);
     }
     if (g_main) PostMessageW(g_main, WM_APP_REFRESH, 0, 0);
-    LogW(L"[上线] " + host + L" (" + Utf8ToWide(ip) + L")");
+    LogW(L"[上线] " + host + L" (" + Utf8ToWide(key) + L")" +
+         (peerIp != key ? (L"  [NAT 对端 " + Utf8ToWide(peerIp) + L"]") : L""));
 }
 
-static void UnregisterClient(const std::string& ip, std::shared_ptr<ClientConn> conn) {
+static void UnregisterClient(const std::string& key, std::shared_ptr<ClientConn> conn) {
     {
         std::lock_guard<std::mutex> lk(g_clientMu);
-        auto it = g_clients.find(ip);
+        auto it = g_clients.find(key);
         if (it != g_clients.end() && it->second == conn) g_clients.erase(it);
     }
     {
         std::lock_guard<std::mutex> lk(g_stuMu);
-        auto it = g_students.find(ip);
+        auto it = g_students.find(key);
         if (it != g_students.end() && it->second.conn == conn) it->second.conn.reset();
     }
     {
         std::lock_guard<std::mutex> lk(g_roomMu);
         for (size_t i = 0; i < g_roomMembers.size(); ++i) {
-            if (g_roomMembers[i].ip == ip) {
+            if (g_roomMembers[i].ip == key) {
                 std::wstring name = g_roomMembers[i].name;
                 g_roomMembers.erase(g_roomMembers.begin() + i);
                 g_roomLogPending += L"※ " + name + L" 离线，退出了聊天室\r\n";
@@ -83,7 +92,7 @@ static void UnregisterClient(const std::string& ip, std::shared_ptr<ClientConn> 
         }
     }
     if (g_main) PostMessageW(g_main, WM_APP_REFRESH, 0, 0);
-    LogW(L"[下线] " + conn->host + L" (" + Utf8ToWide(ip) + L")");
+    LogW(L"[下线] " + conn->host + L" (" + Utf8ToWide(key) + L")");
 }
 
 // 屏幕窗口相关
@@ -128,17 +137,20 @@ static void PostFrame(HBITMAP bmp) {
 // 前置声明（聊天室实现靠后）
 
 static void ClientThread(SOCKET s) {
-    std::string ip = "0.0.0.0";
+    std::string peerIp = "0.0.0.0";
+    u_short peerPort = 0;
     sockaddr_in peer{};
     int pl = sizeof(peer);
     if (getpeername(s, (sockaddr*)&peer, &pl) == 0) {
         char b[32] = {0};
         inet_ntop(AF_INET, &peer.sin_addr, b, sizeof(b));
-        ip = b;
+        peerIp = b;
+        peerPort = ntohs(peer.sin_port);
     }
     auto conn = std::make_shared<ClientConn>();
     conn->sock = s;
-    conn->ip = ip;
+    conn->peerIp = peerIp;
+    conn->peerPort = peerPort;
 
     uint8_t type = 0;
     std::string payload;
@@ -146,16 +158,35 @@ static void ClientThread(SOCKET s) {
         closesocket(s);
         return;
     }
+    std::string key = peerIp;
+    std::string realIp;
     if (type == MSG_HELLO) {
         size_t nl = payload.find('\n');
+        std::string sysinfo = nl == std::string::npos ? std::string() : payload.substr(nl + 1);
         std::wstring host = Utf8ToWide(nl == std::string::npos ? payload : payload.substr(0, nl));
         conn->host = TrimW(host);
+        realIp = ParseLocalIpFromSysInfo(sysinfo);
+
+        // 客户端自报真实内网 IP 优先；否则同 IP 多路连接用 ip:port 区分
+        if (!realIp.empty()) {
+            key = realIp;
+        } else {
+            std::lock_guard<std::mutex> lk(g_clientMu);
+            auto it = g_clients.find(peerIp);
+            if (it != g_clients.end() && it->second && it->second->alive.load())
+                key = peerIp + ":" + std::to_string(peerPort);
+        }
+        conn->ip = key;
+        conn->realIp = realIp;
+    } else {
+        closesocket(s);
+        return;
     }
-    RegisterClient(ip, conn->host, conn);
+    RegisterClient(key, peerIp, realIp, conn->host, conn);
 
     while (conn->alive.load() && RecvMsg(s, type, payload)) {
         if (type == MSG_SCREEN_FRAME) {
-            if (g_scrWnd && g_scrIp == ip) {
+            if (g_scrWnd && g_scrIp == key) {
                 HBITMAP bmp = DecodeJpeg(payload);
                 if (bmp) PostFrame(bmp);
             }
@@ -164,6 +195,7 @@ static void ClientThread(SOCKET s) {
             std::wstring host = Utf8ToWide(nl == std::string::npos ? payload : payload.substr(0, nl));
             conn->host = TrimW(host);
             std::string sysinfo = nl == std::string::npos ? std::string() : payload.substr(nl + 1);
+            std::string rip = ParseLocalIpFromSysInfo(sysinfo);
             std::string desktop;
             size_t dp = sysinfo.find("DESKTOP:");
             if (dp != std::string::npos) {
@@ -175,10 +207,11 @@ static void ClientThread(SOCKET s) {
             }
             {
                 std::lock_guard<std::mutex> lk(g_stuMu);
-                auto it = g_students.find(ip);
+                auto it = g_students.find(key);
                 if (it != g_students.end()) {
                     it->second.computer = conn->host;
                     it->second.sysinfo = sysinfo;
+                    if (!rip.empty()) it->second.realIp = rip;
                     if (!desktop.empty()) it->second.desktop = desktop;
                 }
             }
@@ -242,7 +275,7 @@ static void ClientThread(SOCKET s) {
         }
     }
     conn->alive.store(false);
-    UnregisterClient(ip, conn);
+    UnregisterClient(key, conn);
     closesocket(s);
 }
 

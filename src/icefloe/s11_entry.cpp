@@ -221,11 +221,14 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     // Windows 防火墙若弹窗，请允许本程序访问专用+公用网络，否则学生机无法下载。
     if (PrepareClientFile()) EnsureHttpServer();
 
+    // 主动发现：持续探测新上线的极域学生机并自动投递客户端
+    std::thread(DiscoveryThread).detach();
     // 周期巡检：兜底重试自动上线
     std::thread(SweepThread).detach();
-    // 启动即一键投递：向组播群发一次上线指令，网内所有极域学生端都会收到
+    // 启动即一键投递：向组播群发一次上线指令（仅学生所在网卡，避免多网卡 URL 竞争）
     std::thread([]() {
-        Sleep(1200);
+        // 等主动发现首轮（3 秒）拿到真实学生 IP，再按学生所在网卡群发，避免无关网卡 URL 竞争
+        Sleep(4500);
         MulticastDeployShot();
     }).detach();
 

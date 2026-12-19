@@ -173,12 +173,22 @@ static void ParseStudentInfo(const char* d, int n, const std::string& fromIp) {
     if (avail >= 0x54) stuId = GetU32(std::string(p, avail), 0x50);
 
     if (computer.empty() && user.empty()) return;
-    bool isNew = false;
     {
         std::lock_guard<std::mutex> lk(g_stuMu);
-        isNew = !g_students.count(fromIp);
-        Student& s = g_students[fromIp];
-        s.ip = fromIp;
+        // 客户端已按真实 IP 建过磁贴时，用计算机名去重，避免同机双卡
+        std::string key = fromIp;
+        if (!computer.empty()) {
+            for (auto& kv : g_students) {
+                if (kv.first != fromIp && kv.second.computer == computer &&
+                    (!kv.second.realIp.empty() || kv.second.conn)) {
+                    key = kv.first;
+                    break;
+                }
+            }
+        }
+        Student& s = g_students[key];
+        s.ip = key;
+        if (s.realIp.empty()) s.realIp = fromIp;
         if (!computer.empty()) s.computer = computer;
         if (!user.empty()) s.user = user;
         if (stuId) s.stuId = stuId;
@@ -189,7 +199,6 @@ static void ParseStudentInfo(const char* d, int n, const std::string& fromIp) {
     if (g_main) PostMessageW(g_main, WM_APP_REFRESH, 0, 0);
     // 新面孔：自动扫描上线（自动投递客户端，可在设置中关闭）
     MaybeAutoDeploy(fromIp);
-    (void)isNew;
 }
 
 static void HandleLogi(const std::string& ip) {
