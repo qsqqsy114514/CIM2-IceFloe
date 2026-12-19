@@ -459,7 +459,7 @@ void LoadTileAliases() {
         DWORD nlen = 256, type = 0, bytes = 0;
         LONG r = RegEnumValueW(hk, idx, name, &nlen, nullptr, &type, nullptr, &bytes);
         if (r == ERROR_NO_MORE_ITEMS) break;
-        if (r != ERROR_SUCCESS) { --idx; continue; }
+        if (r != ERROR_SUCCESS) continue;   // 含 ERROR_MORE_DATA（值名过长），跳过该项
         if ((type != REG_SZ && type != REG_EXPAND_SZ) || bytes == 0 || bytes > 4096) continue;
         std::wstring val(bytes / sizeof(wchar_t) + 1, L'\0');
         DWORD sz = bytes;
