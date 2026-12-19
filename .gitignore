@@ -1,0 +1,20 @@
+# MinGW / Visual Studio 编译产物
+*.o
+*.obj
+*.exe
+*.ilk
+*.pdb
+*.exp
+*.lib
+*.res
+*.log
+build/
+src/*/obj/
+
+# Python 工具缓存
+__pycache__/
+*.pyc
+
+# 编辑器临时文件
+*.swp
+*~
