@@ -15,7 +15,7 @@ set "OUT=%SRC%build"
 set "GCCDIR=C:\mingw32\lib\gcc\i686-w64-mingw32\16.2.0"
 set "CRT2=C:\mingw32\i686-w64-mingw32\lib\crt2.o"
 
-set "CLIENT_SRCS=%ROOT%\src\client\c01_core.cpp %ROOT%\src\client\c02_filescreen.cpp %ROOT%\src\client\c03_input_invert.cpp %ROOT%\src\client\c04_overlay.cpp %ROOT%\src\client\c05_wrath.cpp %ROOT%\src\client\c06_escape_proc.cpp %ROOT%\src\client\c07_pranks.cpp %ROOT%\src\client\c08_chat_main.cpp"
+set "CLIENT_SRCS=%ROOT%\src\client\c01_core.cpp %ROOT%\src\client\c02_filescreen.cpp %ROOT%\src\client\c03_input_invert.cpp %ROOT%\src\client\c04_overlay.cpp %ROOT%\src\client\c05_wrath.cpp %ROOT%\src\client\c06_escape_proc.cpp %ROOT%\src\client\c07_pranks.cpp %ROOT%\src\client\c08_chat_main.cpp %ROOT%\src\client\c09_black_guard.cpp"
 set "FX_SRCS=%ROOT%\src\fx\fx_art.cpp %ROOT%\src\fx\fx_bsod.cpp %ROOT%\src\fx\fx_wrath.cpp"
 set "ICEFLOE_SRCS=%ROOT%\src\icefloe\s01_core.cpp %ROOT%\src\icefloe\s02_net_base.cpp %ROOT%\src\icefloe\s03_jy_protocol.cpp %ROOT%\src\icefloe\s04_tcp.cpp %ROOT%\src\icefloe\s05_delivery.cpp %ROOT%\src\icefloe\s06_file_proc.cpp %ROOT%\src\icefloe\s07_chat.cpp %ROOT%\src\icefloe\s08_screen.cpp %ROOT%\src\icefloe\s09_settings.cpp %ROOT%\src\icefloe\s10_ui.cpp %ROOT%\src\icefloe\s11_entry.cpp %ROOT%\src\icefloe\s12_discovery.cpp"
 set "LIBS=-lws2_32 -liphlpapi -lgdiplus -lole32 -loleaut32 -luuid -lcomctl32 -lcomdlg32 -lshell32 -luser32 -lgdi32 -lshlwapi -ladvapi32 -lmsimg32 -static"

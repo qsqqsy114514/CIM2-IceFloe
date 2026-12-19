@@ -173,13 +173,17 @@ static void ParseStudentInfo(const char* d, int n, const std::string& fromIp) {
     if (avail >= 0x54) stuId = GetU32(std::string(p, avail), 0x50);
 
     if (computer.empty() && user.empty()) return;
+    if (IsTileDismissed(fromIp) || IsOwnLocalIp(fromIp)) return;
     {
         std::lock_guard<std::mutex> lk(g_stuMu);
-        // 客户端已按真实 IP 建过磁贴时，用计算机名去重，避免同机双卡
+        // 客户端已按真实 IP 建过磁贴时，只允许把「旧版/NAT 兜底键」合并到真实 IP 磁贴；
+        // 不能按计算机名把两个不同合法 IP 的磁贴合并——克隆的虚拟机计算机名完全相同。
         std::string key = fromIp;
         if (!computer.empty()) {
             for (auto& kv : g_students) {
-                if (kv.first != fromIp && kv.second.computer == computer &&
+                if (kv.first == fromIp) continue;
+                bool legacyKey = kv.first.find(':') != std::string::npos || !IsValidIPv4(kv.first);
+                if (legacyKey && kv.second.computer == computer &&
                     (!kv.second.realIp.empty() || kv.second.conn)) {
                     key = kv.first;
                     break;
@@ -203,6 +207,7 @@ static void ParseStudentInfo(const char* d, int n, const std::string& fromIp) {
 
 static void HandleLogi(const std::string& ip) {
     if (!g_discovery.load()) return;
+    if (IsTileDismissed(ip) || IsOwnLocalIp(ip)) return;
     bool freshStudent = EnsureStudent(ip);
     bool fresh = false;
     {

@@ -166,6 +166,8 @@ using namespace cim;
 #define IDM_RM_UNMUTE    4302
 #define IDM_TRAY_SHOW    4201
 #define IDM_TRAY_QUIT    4202
+#define IDM_TILE_REMOVE       4210
+#define IDM_TILE_PURGE_OFFLINE 4211
 #define IDC_PROMPT_EDIT 101
 #define IDC_DEP_STUDENTNO 4410
 #define IDC_DEP_TARGETIP  4411
@@ -279,6 +281,11 @@ void HandleFileData(std::shared_ptr<ClientConn> c, const std::string& p);
 void HandleRoomIncoming(std::shared_ptr<ClientConn> conn, const std::string& payload);
 std::string IpLastOctet(const std::string& ip);
 std::string ParseLocalIpFromSysInfo(const std::string& sysinfo);
+bool IsOwnLocalIp(const std::string& ip);
+bool IsTileDismissed(const std::string& key);
+void ForgetTileSelection(const std::string& key);
+void PurgeOfflineTiles();
+void RemoveStudentTile(const std::string& key, bool dropConnection);
 std::string TargetNetIp(const std::string& key);
 bool IsSelected(const std::string& ip);
 bool IsValidIPv4(const std::string& ip);

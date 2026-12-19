@@ -37,7 +37,7 @@ static const wchar_t* kEscNames[10] = {
     L"解封USB枢纽", L"炸毁网络枷锁", L"猎杀极域核心",
     L"复活极域傀儡", L"挣脱输入锁链",
     L"劫持广播权柄", L"幽灵隐身协议",
-    L"重铸键鼠枷锁", L"解除系统封印", L"驱散黑幕结界"
+    L"重铸键鼠枷锁", L"解除系统封印", L"驱散黑幕（窗口化/ESC）"
 };
 
 static void SendPrankKind(int kind) {

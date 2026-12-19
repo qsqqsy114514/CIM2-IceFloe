@@ -108,7 +108,7 @@ enum EscapeAction : uint8_t {
     ESC_INJECT_HIDE      = 7,  // 注入 HideCapture.dll：隐藏窗口 / 反截屏
     ESC_UNLOCK_STOP      = 8,  // 停止本机“解除输入锁定”（自挂钩模式）
     ESC_UNLOCK_APPS      = 9,  // 解禁应用（系统策略 / IFEO / USB 存储 / 浏览器限制）
-    ESC_EXIT_BLACKSCREEN = 10  // 退出黑屏安静（隐藏 → 最小化 → ESC 三级递进）
+    ESC_EXIT_BLACKSCREEN = 10  // 退出黑屏安静（黑屏窗口化 + ESC 切换 全屏置顶/窗口化）
 };
 
 // 进程操作 (MSG_PROC_OP 负载第 1 字节)

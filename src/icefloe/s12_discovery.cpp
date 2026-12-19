@@ -142,6 +142,7 @@ static void ProbeBatch(const std::vector<std::string>& candidates,
 }
 
 static void OnStudentFound(const std::string& ip, bool fullSweep) {
+    if (!IsValidIPv4(ip) || IsTileDismissed(ip) || IsOwnLocalIp(ip)) return;
     bool fresh = false;
     {
         std::lock_guard<std::mutex> lk(g_stuMu);
@@ -208,10 +209,15 @@ void DiscoveryThread() {
                 if (sub.empty()) continue;
                 for (int last = 1; last <= 254; ++last) {
                     std::string ip = sub + std::to_string(last);
-                    if (ownIps.count(ip)) continue;
+                    if (ownIps.count(ip) || IsTileDismissed(ip)) continue;
                     uniq.insert(ip);
                 }
             }
+        }
+        // 候选里也可能带着旧学生记录/ARP 残项：统一剔除本机网卡与已被移除的磁贴
+        for (auto it = uniq.begin(); it != uniq.end(); ) {
+            if (ownIps.count(*it) || IsTileDismissed(*it)) it = uniq.erase(it);
+            else ++it;
         }
 
         std::vector<std::string> list(uniq.begin(), uniq.end());

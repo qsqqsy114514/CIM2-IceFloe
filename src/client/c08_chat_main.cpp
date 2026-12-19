@@ -382,6 +382,9 @@ static LRESULT CALLBACK ClientProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp) StartUnlockInputMode();
         else StopUnlockInputMode();
         return 0;
+    case WM_APP_BLACK_ESC:
+        BlackGuardToggleForeground();
+        return 0;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
         case IDC_EXIT:
@@ -952,14 +955,22 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     // 隐藏运行：不显示主窗口，仅作为消息泵在后台工作
     // （网络/恶搞/聊天等消息仍通过 g_ui 分发）
 
-    // 默认脱控功能：客户端运行后即注入广播窗口控制。
-    // BroadcastCtrl.dll 默认行为 = 广播窗口化 + 非置顶；按 ESC 切换 全屏置顶 ↔ 窗口化。
+    // 默认脱控功能一：教师黑屏自动窗口化 + ESC 切换（对齐极域工具包 魔改版）
+    //   - 黑屏窗口自动改造成普通窗口（非全屏、非置顶、带标题栏，可拖动缩放最小化）；
+    //   - 焦点在黑屏窗口上按 ESC：在【全屏置顶】<->【窗口化非置顶】间切换；
+    //   - 低级键盘钩子必须装在带消息循环的 UI 线程，所以在主线程启动。
+    StartBlackGuard();
+
+    // 默认脱控功能二：客户端运行后即注入广播窗口控制。
+    // BroadcastCtrl.dll 默认行为 = 广播窗口化 + 非置顶；按 ESC 切换 全屏置顶 ↔ 窗口化；
+    // 同时它的 BlackGuard 会拦截极域进程内对黑屏窗口的 SetWindowLong/SetWindowPos。
     std::thread([] {
         Sleep(2500);
         int n = InjectDllIntoJy(L"JY_BROADCASTCTRL", L"BroadcastCtrl.dll");
         if (n > 0)
-            NotifyFriendly(L"已默认开启「ESC 切换广播」：\n\n"
+            NotifyFriendly(L"已默认开启「ESC 切换广播 / 黑屏窗口化」：\n\n"
                            L"屏幕广播已自动窗口化并取消置顶，鼠标键盘都能正常用；\n"
+                           L"教师黑屏也会自动变成普通窗口（非全屏、非置顶、可拖动缩放）；\n"
                            L"按 ESC 可在【全屏置顶】和【窗口化非置顶】之间切换。\n\n"
                            L"上课时记得按 ESC 切回去哦～", L"小提示");
     }).detach();
@@ -977,6 +988,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     EndFreeze();
     ShutdownSession();
     StopScreenAndJoin();
+    StopBlackGuard();
     {
         std::lock_guard<std::mutex> lk(g_uploadMu);
         if (g_uploadFile != INVALID_HANDLE_VALUE) {

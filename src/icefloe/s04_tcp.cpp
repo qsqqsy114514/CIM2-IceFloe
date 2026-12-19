@@ -47,8 +47,23 @@ static void RegisterClient(const std::string& key, const std::string& peerIp,
         std::lock_guard<std::mutex> lk(g_clientMu);
         g_clients[key] = conn;
     }
+    std::vector<std::string> staleKeys;
     {
         std::lock_guard<std::mutex> lk(g_stuMu);
+        // 清理旧版/NAT 兜底键留下的离线幽灵磁贴：
+        //   - 形如 "ip:port" 的兜底键（旧客户端未上报真实 IP 时产生，磁贴只显示“1”）；
+        //   - 与本次连接同一 NAT 对端 IP 或同一真实 IP 的离线残留项。
+        // 只清理离线条目，绝不碰其它在线客户端（多台学生机可能共用同一个 NAT 网关 IP）。
+        for (auto& kv : g_students) {
+            if (kv.first == key) continue;
+            if (kv.second.conn) continue;
+            bool legacyKey = kv.first.find(':') != std::string::npos;
+            bool samePeer = !peerIp.empty() && kv.first == peerIp;
+            bool sameReal = !realIp.empty() && kv.second.realIp == realIp;
+            if (legacyKey || samePeer || sameReal) staleKeys.push_back(kv.first);
+        }
+        for (auto& k : staleKeys) g_students.erase(k);
+
         Student& s = g_students[key];
         s.ip = key;
         s.realIp = !realIp.empty() ? realIp : peerIp;
@@ -57,6 +72,7 @@ static void RegisterClient(const std::string& key, const std::string& peerIp,
         if (!host.empty()) s.computer = host;
         s.jyOnline = true;
     }
+    for (auto& k : staleKeys) ForgetTileSelection(k);
     {
         // 已上线，结束该学生与 NAT 对端的投递状态
         std::lock_guard<std::mutex> lk(g_depMu);
@@ -69,6 +85,7 @@ static void RegisterClient(const std::string& key, const std::string& peerIp,
 }
 
 static void UnregisterClient(const std::string& key, std::shared_ptr<ClientConn> conn) {
+    bool erased = false;
     {
         std::lock_guard<std::mutex> lk(g_clientMu);
         auto it = g_clients.find(key);
@@ -77,8 +94,19 @@ static void UnregisterClient(const std::string& key, std::shared_ptr<ClientConn>
     {
         std::lock_guard<std::mutex> lk(g_stuMu);
         auto it = g_students.find(key);
-        if (it != g_students.end() && it->second.conn == conn) it->second.conn.reset();
+        if (it != g_students.end() && it->second.conn == conn) {
+            it->second.conn.reset();
+            // 旧版/NAT 兜底键（ip:port，或未上报真实 IP 时的网关 IP）下线后直接清理，
+            // 不再留下显示成“1”的离线幽灵磁贴（新版客户端以真实内网 IP 建磁贴）。
+            bool legacyKey = key.find(':') != std::string::npos ||
+                             (conn->realIp.empty() && key == conn->peerIp);
+            if (legacyKey) {
+                g_students.erase(it);
+                erased = true;
+            }
+        }
     }
+    if (erased) ForgetTileSelection(key);
     {
         std::lock_guard<std::mutex> lk(g_roomMu);
         for (size_t i = 0; i < g_roomMembers.size(); ++i) {
@@ -178,6 +206,13 @@ static void ClientThread(SOCKET s) {
         }
         conn->ip = key;
         conn->realIp = realIp;
+        // 已被手动移除磁贴的学生：拒绝重新注册，直接关闭连接（客户端不会重连刷屏）
+        if (IsTileDismissed(key) || (!realIp.empty() && IsTileDismissed(realIp))) {
+            LogW(L"[移除] 忽略已移除学生的重连: " + Utf8ToWide(key));
+            conn->alive.store(false);
+            closesocket(s);
+            return;
+        }
     } else {
         closesocket(s);
         return;

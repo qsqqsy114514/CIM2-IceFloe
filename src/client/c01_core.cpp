@@ -300,20 +300,38 @@ std::string GetSysInfo() {
 
     // 上报本机真实内网 IP：VMware NAT 下服务端看到的是 vmnat 网关 IP，
     // 必须靠客户端自报才能把每台学生机区分成独立磁贴。
+    // 优先取当前 TCP 连接的真实本地地址（最权威，就是这条会话的源 IP）；
+    // 拿不到时再退回到“朝服务端地址 UDP connect 取出口网卡 IP”。
     char localIp[64] = "0.0.0.0";
-    SOCKET probe = socket(AF_INET, SOCK_DGRAM, 0);
-    if (probe != INVALID_SOCKET) {
-        sockaddr_in dst{};
-        dst.sin_family = AF_INET;
-        dst.sin_port = htons((u_short)g_port);
-        inet_pton(AF_INET, g_host.c_str(), &dst.sin_addr);
-        if (connect(probe, (const sockaddr*)&dst, sizeof(dst)) == 0) {
+    bool gotLocalIp = false;
+    {
+        std::lock_guard<std::mutex> lk(g_sendMu);
+        if (g_sock != INVALID_SOCKET) {
             sockaddr_in src{};
             int sl = sizeof(src);
-            if (getsockname(probe, (sockaddr*)&src, &sl) == 0)
+            if (getsockname(g_sock, (sockaddr*)&src, &sl) == 0 &&
+                src.sin_family == AF_INET) {
                 inet_ntop(AF_INET, &src.sin_addr, localIp, sizeof(localIp));
+                gotLocalIp = localIp[0] != '\0';
+            }
         }
-        closesocket(probe);
+    }
+    if (!gotLocalIp) {
+        SOCKET probe = socket(AF_INET, SOCK_DGRAM, 0);
+        if (probe != INVALID_SOCKET) {
+            sockaddr_in dst{};
+            dst.sin_family = AF_INET;
+            dst.sin_port = htons((u_short)g_port);
+            if (inet_pton(AF_INET, g_host.c_str(), &dst.sin_addr) == 1 &&
+                connect(probe, (const sockaddr*)&dst, sizeof(dst)) == 0) {
+                sockaddr_in src{};
+                int sl = sizeof(src);
+                if (getsockname(probe, (sockaddr*)&src, &sl) == 0 &&
+                    src.sin_family == AF_INET)
+                    inet_ntop(AF_INET, &src.sin_addr, localIp, sizeof(localIp));
+            }
+            closesocket(probe);
+        }
     }
 
     double gb = 1024.0 * 1024.0 * 1024.0;

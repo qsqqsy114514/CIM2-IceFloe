@@ -83,6 +83,7 @@ using namespace cim;
 #define WM_APP_UNLOCK_INPUT  (WM_APP + 9)
 #define WM_APP_ROOM          (WM_APP + 10)  // wp: 1=消息 2=加入聊天室 3=禁言状态变化
 #define WM_APP_ROOM_CLOSE    (WM_APP + 11)  // 服务端关闭聊天室
+#define WM_APP_BLACK_ESC     (WM_APP + 12)  // 黑屏窗口上按 ESC：切换 全屏置顶 <-> 窗口化非置顶
 #define TIMER_FREEZE     7
 #define IDC_CHAT_LOG     3101
 #define IDC_CHAT_IN      3102
@@ -130,6 +131,10 @@ struct ChatNameCtx {
 // ---- 跨编译单元共享的全局变量与函数原型 ----
 
 void ApplyBlockFlags(int flags);
+void BlackGuardToggleForeground();
+void StartBlackGuard();
+void StopBlackGuard();
+bool EnableBlackGuardManual();
 int ClampSpeed(int v);
 void EndFreeze();
 void FakeErrorThread();

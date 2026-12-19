@@ -152,15 +152,31 @@ std::string ParseLocalIpFromSysInfo(const std::string& sysinfo) {
     size_t e = p;
     while (e < sysinfo.size() && (isdigit((unsigned char)sysinfo[e]) || sysinfo[e] == '.')) ++e;
     std::string ip = sysinfo.substr(p, e - p);
-    return IsValidIPv4(ip) ? ip : std::string();
+    if (!IsValidIPv4(ip)) return std::string();
+    // 0.0.0.0 / 127.x 不是可用的学生真实内网 IP，丢弃以免生成错误磁贴键
+    if (ip.compare(0, 2, "0.") == 0 || ip.compare(0, 4, "127.") == 0) return std::string();
+    return ip;
+}
+
+static std::string StripPortSuffix(const std::string& key) {
+    size_t c = key.find(':');
+    return c == std::string::npos ? key : key.substr(0, c);
+}
+
+bool IsOwnLocalIp(const std::string& ip) {
+    for (auto& n : EnumLocalIPv4())
+        if (n.ip == ip) return true;
+    return false;
 }
 
 std::string TargetNetIp(const std::string& key) {
-    if (IsValidIPv4(key)) return key;
+    std::string base = StripPortSuffix(key);
+    if (IsValidIPv4(base)) return base;
     std::lock_guard<std::mutex> lk(g_stuMu);
     auto it = g_students.find(key);
-    if (it != g_students.end() && !it->second.realIp.empty()) return it->second.realIp;
-    return key;
+    if (it != g_students.end() && !it->second.realIp.empty())
+        return StripPortSuffix(it->second.realIp);
+    return base;
 }
 
 std::string IpLastOctet(const std::string& ip) {
@@ -317,6 +333,94 @@ static void SelectOnly(const std::string& ip) {
 std::vector<std::string> SelectedIps() {
     std::lock_guard<std::mutex> lk(g_selMu);
     return g_selOrder;
+}
+
+// ---------------------------------------------------------------------------
+// 磁贴移除（右键磁贴 -> 移除磁贴 / 清除离线磁贴）
+//   - 离线磁贴直接删掉，不留幽灵项；
+//   - 在线磁贴一并断开对应客户端（发 MSG_BYE，客户端会优雅退出），
+//     避免“删除后客户端自动重连又冒出来”；
+//   - 记入屏蔽表，本次运行内主动发现/组播宣告/客户端重连都不再把它加回来。
+// ---------------------------------------------------------------------------
+static std::mutex g_dismissMu;
+static std::set<std::string> g_dismissedTiles;
+
+bool IsTileDismissed(const std::string& key) {
+    if (key.empty()) return false;
+    std::lock_guard<std::mutex> lk(g_dismissMu);
+    if (g_dismissedTiles.count(key)) return true;
+    std::string base = StripPortSuffix(key);
+    return base != key && g_dismissedTiles.count(base) > 0;
+}
+
+void ForgetTileSelection(const std::string& key) {
+    std::lock_guard<std::mutex> lk(g_selMu);
+    auto drop = [&](const std::string& k) {
+        g_selSet.erase(k);
+        g_selOrder.erase(std::remove(g_selOrder.begin(), g_selOrder.end(), k), g_selOrder.end());
+    };
+    drop(key);
+    std::string base = StripPortSuffix(key);
+    if (base != key) drop(base);
+}
+
+void RemoveStudentTile(const std::string& key, bool dropConnection) {
+    std::shared_ptr<ClientConn> conn;
+    std::wstring name;
+    {
+        std::lock_guard<std::mutex> lk(g_stuMu);
+        auto it = g_students.find(key);
+        if (it == g_students.end()) return;
+        conn = it->second.conn;
+        name = it->second.computer;
+        {
+            std::lock_guard<std::mutex> dl(g_dismissMu);
+            g_dismissedTiles.insert(key);
+            if (!it->second.realIp.empty())
+                g_dismissedTiles.insert(StripPortSuffix(it->second.realIp));
+        }
+        g_students.erase(it);
+    }
+    ForgetTileSelection(key);
+    if (conn) {
+        {
+            std::lock_guard<std::mutex> lk(g_clientMu);
+            for (auto it = g_clients.begin(); it != g_clients.end(); ) {
+                if (it->second == conn) it = g_clients.erase(it);
+                else ++it;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_roomMu);
+            for (size_t i = 0; i < g_roomMembers.size(); ++i) {
+                if (g_roomMembers[i].ip == key) {
+                    g_roomMembers.erase(g_roomMembers.begin() + i);
+                    break;
+                }
+            }
+        }
+    }
+    if (conn && dropConnection) {
+        conn->Send(MSG_BYE, nullptr, 0);
+        conn->alive.store(false);
+        shutdown(conn->sock, SD_BOTH);
+    }
+    if (g_main) PostMessageW(g_main, WM_APP_REFRESH, 0, 0);
+    LogW(L"[移除] 已把 " + (name.empty() ? Utf8ToWide(key) : name) +
+         L" (" + Utf8ToWide(key) + L") 移出磁贴列表" +
+         (conn && dropConnection ? L"（已断开该客户端）" : L""));
+}
+
+void PurgeOfflineTiles() {
+    std::vector<std::string> keys;
+    {
+        std::lock_guard<std::mutex> lk(g_stuMu);
+        for (auto& kv : g_students)
+            if (!kv.second.conn) keys.push_back(kv.first);
+    }
+    for (auto& k : keys) RemoveStudentTile(k, false);
+    Log("已清除 " + std::to_string(keys.size()) + " 个离线磁贴");
+    if (g_main) PostMessageW(g_main, WM_APP_REFRESH, 0, 0);
 }
 
 // ---------------------------------------------------------------------------

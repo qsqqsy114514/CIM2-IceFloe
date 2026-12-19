@@ -959,7 +959,7 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         LayoutMain(h);
         ApplyAntiCaptureMain();
         Log("IceFloe 已启动。监听极域组播 224.50.50.42:4988，TCP 6600 接收客户端。");
-        Log("小提示：点击磁贴选中，双击磁贴查看屏幕。启动时会向组播一键群发上线指令。");
+        Log("小提示：点击磁贴选中，双击查看屏幕，右键可移除磁贴 / 清除离线磁贴。启动时会向组播一键群发上线指令。");
         return 0;
     }
     case WM_SIZE:
@@ -1010,6 +1010,33 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
         }
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        std::string hitIp;
+        for (auto& t : g_tileHits) {
+            if (x >= t.rc.left && x < t.rc.right && y >= t.rc.top && y < t.rc.bottom) {
+                hitIp = t.ip;
+                break;
+            }
+        }
+        POINT pt{ x, y };
+        ClientToScreen(h, &pt);
+        HMENU m = CreatePopupMenu();
+        if (!hitIp.empty()) {
+            AppendMenuW(m, MF_STRING, IDM_TILE_REMOVE, L"移除磁贴（退出此学生）");
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        }
+        AppendMenuW(m, MF_STRING, IDM_TILE_PURGE_OFFLINE, L"清除全部离线磁贴");
+        SetForegroundWindow(h);
+        int cmd = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                                 pt.x, pt.y, 0, h, nullptr);
+        DestroyMenu(m);
+        if (cmd == IDM_TILE_REMOVE && !hitIp.empty())
+            RemoveStudentTile(hitIp, true);
+        else if (cmd == IDM_TILE_PURGE_OFFLINE)
+            PurgeOfflineTiles();
         return 0;
     }
     case WM_COMMAND: {

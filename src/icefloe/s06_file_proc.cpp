@@ -1319,7 +1319,7 @@ static const wchar_t* kEscNames[10] = {
     L"解除U盘限制", L"解除网络限制", L"结束极域进程",
     L"重启极域进程", L"解除输入锁定",
     L"广播窗口控制", L"窗口截屏隐身",
-    L"恢复键鼠锁定", L"解禁系统限制", L"退出教师黑屏"
+    L"恢复键鼠锁定", L"解禁系统限制", L"退出黑屏（窗口化）"
 };
 
 static std::vector<std::shared_ptr<ClientConn>> SelectedConns() {
@@ -1503,7 +1503,7 @@ LRESULT CALLBACK EscapeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             (HMENU)(INT_PTR)IDC_TOOL_CLOSE, g_inst, nullptr);
         HWND hint = CreateWindowExW(0, L"STATIC",
             L"提示：“解除输入锁定”会注入 DLL 并同时启用客户端自挂钩，稳定排在极域钩子之前；\r\n"
-            L"“恢复键鼠锁定”用于结束解除状态；“重启极域进程”会清掉全部注入，等同恢复原样。",
+            L"“退出黑屏（窗口化）”把教师黑屏变成普通窗口，按 ESC 可在全屏置顶/窗口化间切换。",
             WS_CHILD | WS_VISIBLE, m, by + Dp(46), Dp(660), Dp(56),
             h, nullptr, g_inst, nullptr);
         SendMessageW(hint, WM_SETFONT, (WPARAM)g_fontUI, TRUE);

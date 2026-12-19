@@ -398,54 +398,10 @@ static int UnlockAppsPolicies() {
 }
 
 // ---------------------------------------------------------------------------
-// 退出黑屏安静：三级递进（隐藏 → 置底+最小化 → 注入 ESC），
-// 移植自 MythwareToolkit ExitBlackScreen（去掉杀进程级——那等于「杀死极域」）。
-// 枚举时跳过自己进程的窗口，避免误伤恶搞特效的全屏层。
+// 退出黑屏：窗口化 + ESC 切换的完整实现位于 c09_black_guard.cpp
+// （对齐极域工具包 魔改版：不再隐藏/关闭黑屏窗口，而是改造成普通窗口，
+//   ESC 在“全屏置顶 <-> 窗口化非置顶”间切换，应用强行恢复全屏时持续压回）。
 // ---------------------------------------------------------------------------
-static BOOL CALLBACK FindBlackScreenProc(HWND hWnd, LPARAM lp) {
-    if (!IsWindowVisible(hWnd)) return TRUE;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hWnd, &pid);
-    if (pid == GetCurrentProcessId()) return TRUE;
-    LONG ex = GetWindowLongW(hWnd, GWL_EXSTYLE);
-    if (!(ex & WS_EX_TOPMOST)) return TRUE;
-    RECT r{};
-    if (!GetWindowRect(hWnd, &r)) return TRUE;
-    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-    if (r.right - r.left < sw || r.bottom - r.top < sh) return TRUE;
-    *(HWND*)lp = hWnd;
-    return FALSE;
-}
-
-static bool ExitBlackScreenQuiet() {
-    HWND hBlack = nullptr;
-    EnumWindows(FindBlackScreenProc, (LPARAM)&hBlack);
-    if (!hBlack) return false;
-
-    // 第 1 级：悄悄隐藏
-    ShowWindow(hBlack, SW_HIDE);
-    Sleep(200);
-    if (!IsWindowVisible(hBlack)) return true;
-
-    // 第 2 级：置底 + 最小化
-    SetWindowPos(hBlack, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    ShowWindow(hBlack, SW_MINIMIZE);
-    Sleep(200);
-    if (!IsWindowVisible(hBlack) || IsIconic(hBlack)) return true;
-
-    // 第 3 级：给黑屏窗口发 ESC（极域黑屏响应 ESC 退出）
-    SetForegroundWindow(hBlack);
-    Sleep(50);
-    INPUT in[2]{};
-    in[0].type = INPUT_KEYBOARD;
-    in[0].ki.wVk = VK_ESCAPE;
-    in[1].type = INPUT_KEYBOARD;
-    in[1].ki.wVk = VK_ESCAPE;
-    in[1].ki.dwFlags = KEYEVENTF_KEYUP;
-    SendInput(2, in, sizeof(INPUT));
-    Sleep(300);
-    return !IsWindowVisible(hBlack);
-}
 
 // PROCESSENTRY32W.szExeFile 返回的是完整路径（如 C:\...\StudentMain.exe），
 // 与裸进程名比较前必须先取最后一段文件名，否则永远匹配不上。
@@ -730,11 +686,13 @@ void RunEscapeAsync(uint8_t action) {
             break;
         }
         case ESC_EXIT_BLACKSCREEN: {
-            if (ExitBlackScreenQuiet())
-                NotifyFriendly(L"黑屏安静已退出，屏幕恢复啦～", L"小提示");
+            bool any = EnableBlackGuardManual();
+            if (any)
+                NotifyFriendly(L"黑屏窗口已经窗口化，屏幕恢复啦～\n\n"
+                               L"按 ESC 可在【窗口化非置顶】和【全屏置顶】之间切换。", L"小提示");
             else
-                NotifyFriendly(L"没有检测到全屏黑屏窗口，或者常规方式没能退出。\n\n"
-                               L"可以试试「杀死极域」（教师端会显示学生离线）。", L"小提示");
+                NotifyFriendly(L"没有检测到黑屏窗口。\n\n"
+                               L"如果正在黑屏中，请确认极域学生端正在运行。", L"小提示");
             break;
         }
         default:
