@@ -424,6 +424,108 @@ void PurgeOfflineTiles() {
 }
 
 // ---------------------------------------------------------------------------
+// 磁贴重命名（只改服务端显示名，不改学生机的主机名/用户名）
+//   别名按「去掉端口的 IP」保存到 HKCU\Software\IceFloe\Aliases，
+//   重启服务端、学生机重连后仍然生效；留空即恢复默认显示。
+// ---------------------------------------------------------------------------
+static const wchar_t* kAliasRegPath = L"Software\\IceFloe\\Aliases";
+static std::mutex g_aliasMu;
+static std::map<std::string, std::wstring> g_tileAliases;
+
+static std::string AliasKeyOf(const std::string& key) {
+    std::string k = StripPortSuffix(key);
+    size_t a = k.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return std::string();
+    size_t b = k.find_last_not_of(" \t\r\n");
+    return k.substr(a, b - a + 1);
+}
+
+std::wstring TileAliasOf(const std::string& key) {
+    std::string k = AliasKeyOf(key);
+    if (k.empty()) return std::wstring();
+    std::lock_guard<std::mutex> lk(g_aliasMu);
+    auto it = g_tileAliases.find(k);
+    return it == g_tileAliases.end() ? std::wstring() : it->second;
+}
+
+void LoadTileAliases() {
+    std::lock_guard<std::mutex> lk(g_aliasMu);
+    g_tileAliases.clear();
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kAliasRegPath, 0, KEY_READ, &hk) != ERROR_SUCCESS)
+        return;
+    for (DWORD idx = 0; ; ++idx) {
+        wchar_t name[256] = {0};
+        DWORD nlen = 256, type = 0, bytes = 0;
+        LONG r = RegEnumValueW(hk, idx, name, &nlen, nullptr, &type, nullptr, &bytes);
+        if (r == ERROR_NO_MORE_ITEMS) break;
+        if (r != ERROR_SUCCESS) { --idx; continue; }
+        if ((type != REG_SZ && type != REG_EXPAND_SZ) || bytes == 0 || bytes > 4096) continue;
+        std::wstring val(bytes / sizeof(wchar_t) + 1, L'\0');
+        DWORD sz = bytes;
+        if (RegQueryValueExW(hk, name, nullptr, &type, (LPBYTE)&val[0], &sz) != ERROR_SUCCESS)
+            continue;
+        val.resize(wcslen(val.c_str()));
+        val = TrimW(val);
+        std::string k = AliasKeyOf(WideToUtf8(name));
+        if (!k.empty() && !val.empty()) g_tileAliases[k] = val;
+    }
+    RegCloseKey(hk);
+}
+
+void SetTileAlias(const std::string& key, const std::wstring& alias) {
+    std::string k = AliasKeyOf(key);
+    if (k.empty()) return;
+
+    // 清理控制字符、限制长度（磁贴宽度有限）
+    std::wstring val;
+    for (wchar_t ch : alias) {
+        if (ch >= 0x20) val.push_back(ch);
+    }
+    val = TrimW(val);
+    if (val.size() > 24) val.resize(24);
+
+    {
+        std::lock_guard<std::mutex> lk(g_aliasMu);
+        if (val.empty()) g_tileAliases.erase(k);
+        else g_tileAliases[k] = val;
+    }
+
+    std::wstring wk = Utf8ToWide(k);
+    HKEY hk = nullptr;
+    if (val.empty()) {
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, kAliasRegPath, 0, KEY_SET_VALUE, &hk) == ERROR_SUCCESS) {
+            RegDeleteValueW(hk, wk.c_str());
+            RegCloseKey(hk);
+        }
+    } else if (RegCreateKeyExW(HKEY_CURRENT_USER, kAliasRegPath, 0, nullptr, 0,
+                               KEY_SET_VALUE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+        RegSetValueExW(hk, wk.c_str(), 0, REG_SZ, (const BYTE*)val.c_str(),
+                       (DWORD)((val.size() + 1) * sizeof(wchar_t)));
+        RegCloseKey(hk);
+    }
+
+    // 日志里带出原名，便于对照
+    std::wstring oldName;
+    {
+        std::lock_guard<std::mutex> lk(g_stuMu);
+        for (auto& kv : g_students) {
+            if (AliasKeyOf(kv.first) == k || AliasKeyOf(kv.second.realIp) == k) {
+                if (!kv.second.computer.empty()) oldName = kv.second.computer;
+                else if (!kv.second.user.empty()) oldName = kv.second.user;
+                break;
+            }
+        }
+    }
+    if (oldName.empty()) oldName = wk;
+    if (val.empty())
+        LogW(L"[重命名] " + oldName + L" (" + wk + L") 已恢复默认显示名");
+    else
+        LogW(L"[重命名] " + oldName + L" (" + wk + L") 显示名改为「" + val + L"」");
+    if (g_main) PostMessageW(g_main, WM_APP_REFRESH, 0, 0);
+}
+
+// ---------------------------------------------------------------------------
 // 多网卡自适应（VMware VMnet1/VMnet8 + 物理网卡）
 //  修复「自动投递无效」的根因：旧版仅用默认路由出口 IP（通常是物理网卡），
 //  而极域学生机在 VMnet1 网段，导致组播从错误网卡发出、HTTP 下载地址不可达、

@@ -168,6 +168,7 @@ using namespace cim;
 #define IDM_TRAY_QUIT    4202
 #define IDM_TILE_REMOVE       4210
 #define IDM_TILE_PURGE_OFFLINE 4211
+#define IDM_TILE_RENAME        4212
 #define IDC_PROMPT_EDIT 101
 #define IDC_DEP_STUDENTNO 4410
 #define IDC_DEP_TARGETIP  4411
@@ -286,6 +287,9 @@ bool IsTileDismissed(const std::string& key);
 void ForgetTileSelection(const std::string& key);
 void PurgeOfflineTiles();
 void RemoveStudentTile(const std::string& key, bool dropConnection);
+std::wstring TileAliasOf(const std::string& key);
+void SetTileAlias(const std::string& key, const std::wstring& alias);
+void LoadTileAliases();
 std::string TargetNetIp(const std::string& key);
 bool IsSelected(const std::string& ip);
 bool IsValidIPv4(const std::string& ip);
@@ -382,6 +386,7 @@ extern HFONT g_fontBoldSm;
 extern HFONT g_fontMono;
 extern HFONT g_fontSmall;
 extern HFONT g_fontTileNum;
+extern HFONT g_fontTileAlias;
 extern HFONT g_fontUI;
 extern std::map<std::wstring, int> g_iconCache;
 extern HINSTANCE g_inst;

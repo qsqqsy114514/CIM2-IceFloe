@@ -18,3 +18,9 @@ __pycache__/
 # 编辑器临时文件
 *.swp
 *~
+
+# 开发测试工具运行产物
+tools/test/frames/
+tools/test/cmd.txt
+tools/test/diag.log
+tools/test/win/bin/

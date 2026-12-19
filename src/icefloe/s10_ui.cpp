@@ -358,12 +358,29 @@ static void DrawTiles(HDC dc) {
 
         std::string last = IpLastOctet(s.ip);
         std::wstring num = Utf8ToWide(last);
+        std::wstring alias = TileAliasOf(s.ip);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, kAccentD);
-        HGDIOBJ old = SelectObject(dc, g_fontTileNum);
-        RECT nr{ rc.left + Dp(12), rc.top + Dp(8), rc.right - Dp(10), rc.top + Dp(52) };
-        DrawTextW(dc, num.c_str(), -1, &nr, DT_LEFT | DT_SINGLELINE);
-        SelectObject(dc, old);
+        HGDIOBJ old = nullptr;
+        if (!alias.empty()) {
+            // 已重命名：主标题显示自定义名称，右上角保留 IP 末段
+            SetTextColor(dc, kText);
+            old = SelectObject(dc, g_fontTileAlias);
+            RECT ar{ rc.left + Dp(12), rc.top + Dp(10), rc.right - Dp(56), rc.top + Dp(48) };
+            DrawTextW(dc, alias.c_str(), -1, &ar,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(dc, old);
+            SetTextColor(dc, kMuted);
+            old = SelectObject(dc, g_fontSmall);
+            RECT ir{ rc.left + Dp(64), rc.top + Dp(12), rc.right - Dp(26), rc.top + Dp(28) };
+            DrawTextW(dc, num.c_str(), -1, &ir, DT_RIGHT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(dc, old);
+        } else {
+            SetTextColor(dc, kAccentD);
+            old = SelectObject(dc, g_fontTileNum);
+            RECT nr{ rc.left + Dp(12), rc.top + Dp(8), rc.right - Dp(10), rc.top + Dp(52) };
+            DrawTextW(dc, num.c_str(), -1, &nr, DT_LEFT | DT_SINGLELINE);
+            SelectObject(dc, old);
+        }
 
         // 在线状态点
         bool online = s.conn != nullptr;
@@ -388,6 +405,25 @@ static void DrawTiles(HDC dc) {
 
         g_tileHits.push_back({ rc, s.ip });
     }
+}
+
+// 右键「重命名磁贴」：弹输入框改服务端显示名；留空恢复默认（计算机名/用户）
+static void RenameTileDialog(HWND owner, const std::string& ip) {
+    std::wstring initial = TileAliasOf(ip);
+    if (initial.empty()) {
+        std::wstring comp, user;
+        {
+            std::lock_guard<std::mutex> lk(g_stuMu);
+            auto it = g_students.find(ip);
+            if (it != g_students.end()) { comp = it->second.computer; user = it->second.user; }
+        }
+        initial = !comp.empty() ? comp : user;
+        if (initial.empty()) initial = Utf8ToWide(IpLastOctet(ip));
+    }
+    std::wstring out;
+    if (!PromptTextEx(owner, L"重命名磁贴", L"输入新的显示名称（留空恢复默认）：", initial, out))
+        return;
+    SetTileAlias(ip, out);
 }
 
 static void PaintMain(HWND h) {
@@ -959,7 +995,7 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         LayoutMain(h);
         ApplyAntiCaptureMain();
         Log("IceFloe 已启动。监听极域组播 224.50.50.42:4988，TCP 6600 接收客户端。");
-        Log("小提示：点击磁贴选中，双击查看屏幕，右键可移除磁贴 / 清除离线磁贴。启动时会向组播一键群发上线指令。");
+        Log("小提示：点击磁贴选中，双击查看屏幕，右键可重命名 / 移除磁贴 / 清除离线磁贴。启动时会向组播一键群发上线指令。");
         return 0;
     }
     case WM_SIZE:
@@ -1025,6 +1061,11 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         ClientToScreen(h, &pt);
         HMENU m = CreatePopupMenu();
         if (!hitIp.empty()) {
+            std::wstring alias = TileAliasOf(hitIp);
+            std::wstring renameText = alias.empty()
+                ? std::wstring(L"重命名磁贴…")
+                : (L"重命名磁贴（当前：" + alias + L"）…");
+            AppendMenuW(m, MF_STRING, IDM_TILE_RENAME, renameText.c_str());
             AppendMenuW(m, MF_STRING, IDM_TILE_REMOVE, L"移除磁贴（退出此学生）");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         }
@@ -1033,7 +1074,9 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         int cmd = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
                                  pt.x, pt.y, 0, h, nullptr);
         DestroyMenu(m);
-        if (cmd == IDM_TILE_REMOVE && !hitIp.empty())
+        if (cmd == IDM_TILE_RENAME && !hitIp.empty())
+            RenameTileDialog(h, hitIp);
+        else if (cmd == IDM_TILE_REMOVE && !hitIp.empty())
             RemoveStudentTile(hitIp, true);
         else if (cmd == IDM_TILE_PURGE_OFFLINE)
             PurgeOfflineTiles();

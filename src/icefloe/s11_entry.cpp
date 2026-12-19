@@ -42,6 +42,7 @@ static void CreateFonts() {
     g_fontBold = mk(18, FW_BOLD, L"Microsoft YaHei UI");
     g_fontBoldSm = mk(10, FW_BOLD, L"Microsoft YaHei UI");
     g_fontTileNum = mk(26, FW_BOLD, L"Consolas");
+    g_fontTileAlias = mk(13, FW_BOLD, L"Microsoft YaHei UI");
     g_fontMono = mk(10, FW_NORMAL, L"Consolas");
 }
 
@@ -141,6 +142,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     if (argv) { LocalFree(argv); argv = nullptr; }
 
     LoadSettings();
+    LoadTileAliases();
     argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
         if (argc > 1) {

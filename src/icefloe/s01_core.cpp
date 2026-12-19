@@ -127,7 +127,7 @@ HBRUSH g_brushBg = nullptr, g_brushCard = nullptr, g_brushCard2 = nullptr;
 HBRUSH g_brushDark = nullptr;   // 日志窗口终端底色
 HFONT g_fontUI = nullptr, g_fontSmall = nullptr, g_fontBold = nullptr,
               g_fontBoldSm = nullptr;
-HFONT g_fontTileNum = nullptr, g_fontMono = nullptr;
+HFONT g_fontTileNum = nullptr, g_fontTileAlias = nullptr, g_fontMono = nullptr;
 
 int Dp(int v) { return MulDiv(v, g_dpi, 96); }
 

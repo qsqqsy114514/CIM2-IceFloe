@@ -60,6 +60,8 @@ static std::wstring DesktopDir() {
 }
 
 std::wstring StudentNameOfIp(const std::string& ip) {
+    std::wstring alias = TileAliasOf(ip);
+    if (!alias.empty()) return alias;
     std::wstring comp, user;
     {
         std::lock_guard<std::mutex> lk(g_stuMu);
