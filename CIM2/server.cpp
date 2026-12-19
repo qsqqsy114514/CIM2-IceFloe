@@ -24,6 +24,7 @@
 // 演示用途：聊天、屏幕查看、文件管理、视觉恶搞。不含免杀/隐藏/持久化处理。
 //
 #include "protocol.h"
+#include "src/fx/fx_api.h"
 
 #include <atomic>
 #include <cstdio>
@@ -1316,281 +1317,15 @@ static void OpenChatWindow() {
 }
 
 // ---------------------------------------------------------------------------
-// 黑客终端特效：下发攻击/脱控指令时，本机弹出几块“数字雨”终端壮声势
-// （窗口层反截屏，教师端截屏看不到；点击任意位置关闭，播完自动退场）
-// 经典款陈词滥调全套奉上：代码滚动 + 黑入进度条 + ACCESS GRANTED
+// 炫酷真终端特效（自研 fx 引擎）：真 conhost + ANSI 真彩色 + ASCII 艺术字
+//   + 多色动态进度条 + 多色滚动代码流，取代旧的单调编译提示 / 自绘数字雨。
+//   子进程入口 "--fxconsole <seed> <slot> <mode>"，由 SpawnHackerFX 拉起。
 // ---------------------------------------------------------------------------
-static HBRUSH g_fxBrush = nullptr;   // 绿色（进度条/边框）
-
-struct FxState {
-    int   colN;
-    int*  headY;        // 每列雨头所在行
-    int   cellH;
-    int   durMs;
-    DWORD born;
-    int   logTick;
-    int   logCount;
-    wchar_t logs[6][110];
-    HFONT fTitle, fBody, fLog;
-};
-
-static const wchar_t* kFxGlyphs =
-    L"01<>#$%&@*+=~ﾊﾋｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾂﾃﾅﾆﾇﾈﾌﾍﾎ0123456789ABCDEF";
-
-static const wchar_t* kFxLogPool[] = {
-    L"[OK] handshake with node %04X ... accepted",
-    L"[..] injecting payload @ 0x6A900000",
-    L"[OK] hook chain severed (user32.dll)",
-    L"[..] TDKeybd IOCTL 0x220000 -> sent",
-    L"[OK] LSP filter stripped from stack",
-    L"[..] enumerating protected processes",
-    L"[OK] stealth layer engaged (anti-capture)",
-    L"[**] root shell acquired",
-    L"[OK] bypassing classroom firewall",
-    L"[..] spoofing keystroke stream",
-    L"[OK] dropping decoys into hosts",
-    L"[..] wiping access breadcrumbs"
-};
-static const int kFxLogN = (int)(sizeof(kFxLogPool) / sizeof(kFxLogPool[0]));
-
-static HFONT FxMakeFont(int px) {
-    return CreateFontW(-px, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                       0, 0, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN,
-                       L"Consolas");
+static void FxConsoleMode(unsigned seed, int slot, int mode) {
+    fx::ConsoleMode(seed, slot, mode);
 }
-
-static void FxAppendLog(FxState* st, const wchar_t* line) {
-    if (st->logCount < 6) {
-        lstrcpynW(st->logs[st->logCount++], line, 110);
-    } else {
-        for (int i = 1; i < 6; ++i)
-            lstrcpynW(st->logs[i - 1], st->logs[i], 110);
-        lstrcpynW(st->logs[5], line, 110);
-    }
-}
-
-static void FxPaint(HWND h, FxState* st, HDC dc) {
-    RECT rc{};
-    GetClientRect(h, &rc);
-    HBRUSH bk = (HBRUSH)GetStockObject(BLACK_BRUSH);
-    FillRect(dc, &rc, bk);
-    SetBkMode(dc, TRANSPARENT);
-
-    const int logH = Dp(84), barH = Dp(22);
-    const int barY = rc.bottom - logH - barH - Dp(14);
-    const int rainTop = Dp(22), rainBottom = barY - Dp(6);
-
-    // 终端标题行
-    SelectObject(dc, st->fTitle);
-    wchar_t ttl[96];
-    wsprintfW(ttl, L"root@cim2:~# breach --node %04X --force --silent",
-              (unsigned)(GetTickCount64() & 0xFFFF));
-    SetTextColor(dc, RGB(70, 150, 85));
-    TextOutW(dc, Dp(8), Dp(5), ttl, lstrlenW(ttl));
-
-    // 数字雨
-    SelectObject(dc, st->fBody);
-    const int cellW = Dp(11);
-    COLORREF greens[5] = {
-        RGB(190, 255, 205), RGB(40, 240, 80), RGB(20, 180, 60),
-        RGB(10, 120, 45), RGB(5, 70, 30)
-    };
-    const int glyphN = lstrlenW(kFxGlyphs);
-    for (int c = 0; c < st->colN; ++c) {
-        int x = c * cellW;
-        if (x + cellW > rc.right) break;
-        int hy = st->headY[c];
-        for (int t = 0; t < 12; ++t) {           // 拖尾 12 格，头亮尾暗
-            int y = rainTop + (hy - t) * st->cellH;
-            if (y < rainTop || y + st->cellH > rainBottom) continue;
-            wchar_t g = kFxGlyphs[rand() % glyphN];
-            SetTextColor(dc, greens[t < 5 ? t : 4]);
-            TextOutW(dc, x, y, &g, 1);
-        }
-        if (rand() % 8 == 0) st->headY[c]++;
-        if ((hy + 1) * st->cellH > rainBottom - rainTop) st->headY[c] = 0;
-    }
-
-    // 黑入进度条
-    int prog = (int)((GetTickCount() - st->born) * 100 / st->durMs);
-    if (prog > 100) prog = 100;
-    RECT br = { Dp(8), barY, rc.right - Dp(8), barY + barH };
-    FrameRect(dc, &br, g_fxBrush);
-    RECT fill = { br.left + 2, br.top + 2,
-                  br.left + 2 + (br.right - br.left - 4) * prog / 100,
-                  br.bottom - 2 };
-    FillRect(dc, &fill, g_fxBrush);
-    wchar_t bt[64];
-    if (prog >= 100) wsprintfW(bt, L"ACCESS GRANTED");
-    else wsprintfW(bt, L"BREACHING TARGET ... %d%%", prog);
-    SetTextColor(dc, prog >= 100 ? RGB(120, 255, 140) : RGB(40, 220, 90));
-    TextOutW(dc, Dp(14), barY + Dp(4), bt, lstrlenW(bt));
-
-    // 滚动作战日志
-    RECT lr = { Dp(8), barY + barH + Dp(8), rc.right - Dp(8), rc.bottom - Dp(8) };
-    FrameRect(dc, &lr, g_fxBrush);
-    SelectObject(dc, st->fLog);
-    SetTextColor(dc, RGB(60, 190, 80));
-    int ly = lr.top + Dp(6);
-    for (int i = 0; i < st->logCount; ++i) {
-        if (ly + Dp(15) > lr.bottom - Dp(4)) break;
-        TextOutW(dc, lr.left + Dp(6), ly, st->logs[i], lstrlenW(st->logs[i]));
-        ly += Dp(15);
-    }
-}
-
-static LRESULT CALLBACK FxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
-    FxState* st = (FxState*)GetWindowLongPtrW(h, GWLP_USERDATA);
-    switch (msg) {
-    case WM_CREATE: {
-        st = (FxState*)((CREATESTRUCTW*)lp)->lpCreateParams;
-        SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)st);
-        st->fTitle = FxMakeFont(Dp(12));
-        st->fBody  = FxMakeFont(Dp(15));
-        st->fLog   = FxMakeFont(Dp(12));
-        SetTimer(h, 1, 40, nullptr);
-        return 0;
-    }
-    case WM_TIMER:
-        if (++st->logTick >= 7) {
-            st->logTick = 0;
-            wchar_t buf[110];
-            wsprintfW(buf, kFxLogPool[rand() % kFxLogN],
-                      (unsigned)(rand() & 0xFFFF));
-            FxAppendLog(st, buf);
-        }
-        InvalidateRect(h, nullptr, FALSE);
-        if (GetTickCount() - st->born > (DWORD)st->durMs + 900)
-            DestroyWindow(h);
-        return 0;
-    case WM_PAINT: {
-        PAINTSTRUCT ps;
-        HDC dc = BeginPaint(h, &ps);
-        FxPaint(h, st, dc);
-        EndPaint(h, &ps);
-        return 0;
-    }
-    case WM_LBUTTONDOWN:
-        DestroyWindow(h);
-        return 0;
-    case WM_DESTROY:
-        KillTimer(h, 1);
-        DeleteObject(st->fTitle);
-        DeleteObject(st->fBody);
-        DeleteObject(st->fLog);
-        delete[] st->headY;
-        delete st;
-        return 0;
-    default:
-        break;
-    }
-    return DefWindowProcW(h, msg, wp, lp);
-}
-
-// ---- 真·Windows 终端特效 -------------------------------------------------
-// 不再自绘窗口：用 AllocConsole() 创建真正的 conhost 控制台，写入滚动代码流。
-// 主程序带 "--fxconsole <seed> <slot>" 参数启动时会进入 FxConsoleMode，
-// SpawnHackerFX 负责拉起若干个这样的子进程，位置落在屏幕四周且内容随机。
-static void FxWriteLine(HANDLE out, const std::string& s) {
-    DWORD wrote = 0;
-    WriteConsoleA(out, s.data(), (DWORD)s.size(), &wrote, nullptr);
-}
-
-// 拼一行"像在编译/执行一大堆代码"的输出，全部英文避免控制台代码页乱码。
-static std::string FxCodeLine() {
-    static const char* files[] = {
-        "src/net/tunnel.cpp", "src/core/dispatch.cpp", "src/hook/message.cpp",
-        "src/crypto/aes.cpp", "src/ui/overlay.cpp", "src/drv/tdkeybd.cpp",
-        "src/inject/remote.cpp", "src/util/buffer.cpp", "src/net/protocol.cc",
-        "src/core/scheduler.cpp", "src/hide/capture.cpp", "src/main.cpp"
-    };
-    static const char* cmds[] = {
-        "cmake --build . --config Release -j8",
-        "g++ -std=c++17 -O2 -mwindows -c %s -o build/%s.o",
-        "cl /EHsc /O2 /DWIN32 %s /Fe:build/out.obj",
-        "link /SUBSYSTEM:WINDOWS /MACHINE:X86 build\\*.obj",
-        "mt -manifest app.manifest -outputresource:bin\\agent.exe;#1",
-        "certutil -hashfile payload.bin SHA256",
-        "robocopy build dist /MIR /NFL /NDL /NJH"
-    };
-    static const char* warns[] = {
-        "warning: unused variable 'ctx' [-Wunused-variable]",
-        "warning: ignoring return value of 'WriteFile'",
-        "note: candidate function not viable: expects 3 arguments",
-        "warning: cast from 'DWORD' to 'int' may change value",
-        "info: resolving 'MH_Initialize' by linking to __imp_MH_Initialize"
-    };
-    int k = rand() % 10;
-    char buf[256];
-    int pct = 5 + rand() % 94;
-    if (k < 5) {
-        snprintf(buf, sizeof(buf), "[ %2d%%] Building CXX object CMakeFiles/agent.dir/%s.o",
-                 pct, files[rand() % (sizeof(files)/sizeof(files[0]))]);
-    } else if (k < 7) {
-        const char* f = files[rand() % (sizeof(files)/sizeof(files[0]))];
-        snprintf(buf, sizeof(buf), "%s: L%d:C%d: %s", f, 20 + rand() % 400,
-                 3 + rand() % 40, warns[rand() % (sizeof(warns)/sizeof(warns[0]))]);
-    } else if (k < 9) {
-        snprintf(buf, sizeof(buf), "C:\\build\\src> %s", cmds[rand() % (sizeof(cmds)/sizeof(cmds[0]))]);
-    } else {
-        snprintf(buf, sizeof(buf), "%s", cmds[rand() % (sizeof(cmds)/sizeof(cmds[0]))]);
-    }
-    return std::string(buf);
-}
-
-// 子进程入口：真正的控制台 + 随机代码流，落在屏幕四周随机位置。
-static void FxConsoleMode(unsigned seed, int slot) {
-    srand(seed ? seed : (unsigned)GetTickCount());
-    if (!AllocConsole()) return;
-    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (out == INVALID_HANDLE_VALUE) { FreeConsole(); return; }
-    SetConsoleTitleW(L"cmd.exe");
-
-    int sw = GetSystemMetrics(SM_CXSCREEN);
-    int sh = GetSystemMetrics(SM_CYSCREEN);
-    int ww = 560 + rand() % 220, wh = 300 + rand() % 180;
-    if (ww >= sw) ww = sw - 40;
-    if (wh >= sh) wh = sh - 40;
-    int x = 0, y = 0;
-    switch (slot % 4) {
-    case 0:  x = rand() % (sw - ww > 0 ? sw - ww : 1); y = rand() % 48; break;             // 上
-    case 1:  x = sw - ww - rand() % 48; y = rand() % (sh - wh > 0 ? sh - wh : 1); break;   // 右
-    case 2:  x = rand() % (sw - ww > 0 ? sw - ww : 1); y = sh - wh - rand() % 48; break;   // 下
-    default: x = rand() % 48; y = rand() % (sh - wh > 0 ? sh - wh : 1); break;             // 左
-    }
-    HWND chw = GetConsoleWindow();
-    if (chw) {
-        MoveWindow(chw, x, y, ww, wh, TRUE);
-        ShowWindow(chw, SW_SHOW);
-    }
-
-    FxWriteLine(out, "Microsoft Windows [Version 10.0.19045.4046]\r\n");
-    FxWriteLine(out, "(c) Microsoft Corporation. All rights reserved.\r\n\r\n");
-    int lines = 22 + rand() % 26;
-    for (int i = 0; i < lines; ++i) {
-        FxWriteLine(out, FxCodeLine() + "\r\n");
-        Sleep(45 + rand() % 110);
-    }
-    FxWriteLine(out, "Build succeeded.\r\n    0 Warning(s)\r\n    0 Error(s)\r\n\r\nC:\\build\\src> _");
-    Sleep(2200);                 // 播完停留片刻
-    FreeConsole();               // 控制台随之关闭
-}
-
-static void SpawnHackerFX(int count) {
-    wchar_t exe[MAX_PATH] = {0};
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    unsigned seed = (unsigned)GetTickCount64() ^ ((unsigned)rand() << 16);
-    for (int i = 0; i < count; ++i) {
-        wchar_t cmd[768];
-        swprintf(cmd, 768, L"\"%s\" --fxconsole %u %d", exe, seed + (unsigned)i * 7919, i);
-        STARTUPINFOW si{}; si.cb = sizeof(si);
-        PROCESS_INFORMATION pi{};
-        if (CreateProcessW(exe, cmd, nullptr, nullptr, FALSE,
-                           0, nullptr, nullptr, &si, &pi)) {
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-        }
-    }
+static void SpawnHackerFX(int count, int mode = fx::TERM_CIM2_LAUNCH) {
+    fx::SpawnTerminals(count, mode);
 }
 
 // ---------------------------------------------------------------------------
@@ -2560,8 +2295,10 @@ static void SendFileOp(uint8_t op, const std::string& payload, const char* logTe
     std::string data;
     data.push_back((char)op);
     data += payload;
-    if (SendTo(c, MSG_FILE_OP, data.data(), data.size()))
+    if (SendTo(c, MSG_FILE_OP, data.data(), data.size())) {
         PostLog(std::string("\r\n[文件] ") + logText + "\r\n", false);
+        if (op == FOP_RUN) SpawnHackerFX(2, fx::TERM_CIM2_LAUNCH);
+    }
     else
         PostLog("\r\n[文件] 指令发送失败\r\n", false);
 }
@@ -4680,7 +4417,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc > 3 && _wcsicmp(argv[1], L"--fxconsole") == 0) {
-        FxConsoleMode((unsigned)wcstoul(argv[2], nullptr, 10), _wtoi(argv[3]));
+        int mode = (argc > 4) ? _wtoi(argv[4]) : fx::TERM_CIM2_LAUNCH;
+        FxConsoleMode((unsigned)wcstoul(argv[2], nullptr, 10), _wtoi(argv[3]), mode);
         LocalFree(argv);
         return 0;
     }

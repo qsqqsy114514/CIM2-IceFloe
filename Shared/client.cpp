@@ -20,8 +20,8 @@
 // 由使用者自行运行；托盘常驻，可右键退出。
 // 恶搞效果均为视觉/窗口级；脱控功能仅在服务端主动下发时解除极域限制，不做隐藏与持久化。
 
-// prankfx 桥接（源码已并入 vendor/prankfx）
-void RunPrankFxSession(int seconds, bool (*should_stop)());
+// 自研视觉特效引擎（上帝之鞭 / 假蓝屏 / 彩色终端，不再依赖 vendor/prankfx）
+#include "src/fx/fx_api.h"
 #include "protocol.h"
 
 #include <atomic>
@@ -1632,15 +1632,16 @@ static void RunChaos(int durMs) {
         if (IsWindow(fw.h)) DestroyWindow(fw.h);
 }
 
-static void RunWrath(int durMs) {
-    std::thread(FakeErrorThread).detach();
-    RunTextOverlay(L"正在获取完全控制权限...", L"", 3000);
-    if (g_prankCancel.load() || !g_running.load()) return;
-    RunTextOverlay(L"我即是天命。", L"", 3000);
-    if (g_prankCancel.load() || !g_running.load()) return;
+// 原作者声明原文（自研炫酷开场窗口与旧版兼容窗口共用，逐字原样保留）
+static const wchar_t* kAuthorNoticeText =
+    L"本程序作者：Cheat_seal（2026届高一（14）班学生）\n"
+    L"如果你不是14班的人还是被整了：请记住真正的原作者，\n"
+    L"而不要把整你的脚本小子当成什么\u201C低调的黑客\u201D。";
 
-    // prankfx 特效合集（原 prankfx.exe 代码已并入客户端，作为上帝之鞭的威力增强版）
-    RunPrankFxSession(durMs / 1000, []() {
+static void RunWrath(int durMs) {
+    // 完全自研的上帝之鞭：彩色 ASCII 艺术字声明 -> 真终端 + 真 MessageBox 风暴
+    // -> 原生窗口乱飞 + 屏幕反色嵌套 -> 逼真假蓝屏（含假二维码）
+    fx::RunWrath(durMs, kAuthorNoticeText, []() {
         return g_prankCancel.load() || !g_running.load();
     });
     SetInvert(false);
@@ -3049,6 +3050,7 @@ static void StopPranks() {
     StopStubborn();
     StopPrison();
     ClearDesktopBomb();
+    fx::StopAll();
     EnumWindows(CloseWindowByTitle, (LPARAM)L"系统错误");
 }
 
@@ -3101,11 +3103,7 @@ static LRESULT CALLBACK AuthorNoticeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         SelectObject(dc, g_fontUI);
         SetTextColor(dc, RGB(235, 235, 235));
         RECT r1{24, rc.bottom / 2 - 60, rc.right - 24, rc.bottom / 2 + 60};
-        DrawTextW(dc,
-            L"本程序作者：Cheat_seal（2026届高一（14）班学生）\n"
-            L"如果你不是14班的人还是被整了：请记住真正的原作者，\n"
-            L"而不要把整你的脚本小子当成什么\u201C低调的黑客\u201D。",
-            -1, &r1, DT_CENTER | DT_WORDBREAK);
+        DrawTextW(dc, kAuthorNoticeText, -1, &r1, DT_CENTER | DT_WORDBREAK);
 
         wchar_t cd[64];
         LONG left = (LONG)GetWindowLongPtrW(h, GWLP_USERDATA);
@@ -3186,7 +3184,7 @@ static void StartPrank(int kind, int durMs, int param) {
     g_prankThread = std::thread([kind, durMs] {
         switch (kind) {
         case PRANK_WRATH:
-            ShowAuthorNotice(6);  // 攻击前先亮明作者
+            // 炫酷作者声明已内置在 fx::RunWrath 的开场演出中（署名原文不变）
             RunWrath(durMs);
             break;
         case PRANK_BLACKOUT:
@@ -3196,8 +3194,11 @@ static void StartPrank(int kind, int durMs, int param) {
             g_fakeImage = LoadPngResource(L"MINECRAFT");
             break;
         case PRANK_BSOD:
-            g_fakeImage = LoadPngResource(L"BSOD");
-            break;
+            // 蓝屏死机降临：复用自研假蓝屏（纯 GDI 自适应 + 假二维码，不再拉伸 PNG）
+            fx::ShowBsodAsync(durMs > 0 ? durMs : 10000,
+                              L"DRIVER_IRQL_NOT_LESS_OR_EQUAL (0x000000D1)",
+                              []() { return g_prankCancel.load() || !g_running.load(); });
+            return;
         default:
             break;
         }
