@@ -1,0 +1,7 @@
+#include <windows.h>
+1 24 "client.manifest"
+MINECRAFT RCDATA "minecraft.png"
+BSOD RCDATA "BSOD.png"
+JY_UNLOCKINPUT RCDATA "assets/UnlockInput.dll"
+JY_BROADCASTCTRL RCDATA "assets/BroadcastCtrl.dll"
+JY_HIDECAPTURE RCDATA "assets/HideCapture.dll"
