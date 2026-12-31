@@ -95,6 +95,7 @@ static volatile const char kConfigBlock[128] = "RCDCFG:127.0.0.1:6600";
 #define WM_APP_ROOM_CLOSE    (WM_APP + 11)  // 服务端关闭聊天室
 
 #define TIMER_FREEZE     7
+#define TIMER_PRANK_AUTO 8   // 恶搞定时收尾（由 UI 线程处理，不再跨线程 DestroyWindow）
 
 #define IDC_CHAT_LOG     3101
 #define IDC_CHAT_IN      3102

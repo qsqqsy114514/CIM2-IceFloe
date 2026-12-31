@@ -34,6 +34,10 @@
 SOCKET g_listen = INVALID_SOCKET;
 int g_port = 6600;
 
+// 断开等待：ClientThread 收尾（socket 关闭、磁贴/会话已清理）后置 conn->closed 并唤醒
+std::mutex g_connWaitMu;
+std::condition_variable g_connWaitCv;
+
 // 前置声明（实现在后面的文件管理 / 聊天室部分）
 
 // 关键修复：VMware NAT 下所有学生机的 TCP 连接对端 IP 都是 vmnat.exe 的网关地址，
@@ -73,12 +77,6 @@ static void RegisterClient(const std::string& key, const std::string& peerIp,
         s.jyOnline = true;
     }
     for (auto& k : staleKeys) ForgetTileSelection(k);
-    {
-        // 已上线，结束该学生与 NAT 对端的投递状态
-        std::lock_guard<std::mutex> lk(g_depMu);
-        g_depInFlight.erase(key);
-        g_depInFlight.erase(peerIp);
-    }
     if (g_main) PostMessageW(g_main, WM_APP_REFRESH, 0, 0);
     LogW(L"[上线] " + host + L" (" + Utf8ToWide(key) + L")" +
          (peerIp != key ? (L"  [NAT 对端 " + Utf8ToWide(peerIp) + L"]") : L""));
@@ -95,15 +93,10 @@ static void UnregisterClient(const std::string& key, std::shared_ptr<ClientConn>
         std::lock_guard<std::mutex> lk(g_stuMu);
         auto it = g_students.find(key);
         if (it != g_students.end() && it->second.conn == conn) {
-            it->second.conn.reset();
-            // 旧版/NAT 兜底键（ip:port，或未上报真实 IP 时的网关 IP）下线后直接清理，
-            // 不再留下显示成“1”的离线幽灵磁贴（新版客户端以真实内网 IP 建磁贴）。
-            bool legacyKey = key.find(':') != std::string::npos ||
-                             (conn->realIp.empty() && key == conn->peerIp);
-            if (legacyKey) {
-                g_students.erase(it);
-                erased = true;
-            }
+            // 掉线即清理磁贴：列表里只保留真正连着的客户端。
+            // 客户端重新上线（重新投递后启动）会在 RegisterClient 里重新建磁贴。
+            g_students.erase(it);
+            erased = true;
         }
     }
     if (erased) ForgetTileSelection(key);
@@ -153,13 +146,22 @@ static HBITMAP DecodeJpeg(const std::string& data) {
     return hb;
 }
 
-static void PostFrame(HBITMAP bmp) {
+// 仅当接收到的帧确实属于当前正在监视的学生时才替换位图。
+// 位图的替换与 WM_PAINT 的整段使用都在 g_scrMu 下进行（见 s08_screen.cpp），
+// 不再出现「UI 线程拿到裸 HBITMAP 后网络线程 DeleteObject」的释放后使用。
+static void PostFrameForTarget(const std::string& key, HBITMAP bmp) {
+    HWND notify = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_scrMu);
+        if (!g_scrWnd || g_scrIp != key) {
+            if (bmp) DeleteObject(bmp);
+            return;
+        }
         if (g_scrBmp) DeleteObject(g_scrBmp);
         g_scrBmp = bmp;
+        notify = g_scrWnd;
     }
-    if (g_scrWnd) InvalidateRect(g_scrWnd, nullptr, FALSE);
+    if (notify) InvalidateRect(notify, nullptr, FALSE);
 }
 
 // 前置声明（聊天室实现靠后）
@@ -180,10 +182,24 @@ static void ClientThread(SOCKET s) {
     conn->peerIp = peerIp;
     conn->peerPort = peerPort;
 
+    EnableTcpKeepAlive(s);
+
+    auto Finish = [&]() {
+        conn->alive.store(false);
+        closesocket(s);
+        conn->closed.store(true);
+        g_connWaitCv.notify_all();
+    };
+
+    // 首包（MSG_HELLO）最多等 10 秒：只建连不发数据的连接不能永久占住线程。
+    // 握手完成后取消接收超时，长连接的空闲/半开状态交给 TCP 保活判断。
+    DWORD hsTimeout = 10000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&hsTimeout, sizeof(hsTimeout));
+
     uint8_t type = 0;
     std::string payload;
     if (!RecvMsg(s, type, payload)) {
-        closesocket(s);
+        Finish();
         return;
     }
     std::string key = peerIp;
@@ -206,24 +222,26 @@ static void ClientThread(SOCKET s) {
         }
         conn->ip = key;
         conn->realIp = realIp;
-        // 已被手动移除磁贴的学生：拒绝重新注册，直接关闭连接（客户端不会重连刷屏）
-        if (IsTileDismissed(key) || (!realIp.empty() && IsTileDismissed(realIp))) {
-            LogW(L"[移除] 忽略已移除学生的重连: " + Utf8ToWide(key));
-            conn->alive.store(false);
-            closesocket(s);
-            return;
-        }
     } else {
-        closesocket(s);
+        Finish();
         return;
+    }
+    {
+        DWORD noTimeout = 0;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&noTimeout, sizeof(noTimeout));
     }
     RegisterClient(key, peerIp, realIp, conn->host, conn);
 
     while (conn->alive.load() && RecvMsg(s, type, payload)) {
         if (type == MSG_SCREEN_FRAME) {
-            if (g_scrWnd && g_scrIp == key) {
+            bool target = false;
+            {
+                std::lock_guard<std::mutex> lk(g_scrMu);
+                target = (g_scrWnd && g_scrIp == key);
+            }
+            if (target) {
                 HBITMAP bmp = DecodeJpeg(payload);
-                if (bmp) PostFrame(bmp);
+                if (bmp) PostFrameForTarget(key, bmp);
             }
         } else if (type == MSG_HELLO) {
             size_t nl = payload.find('\n');
@@ -312,15 +330,19 @@ static void ClientThread(SOCKET s) {
     conn->alive.store(false);
     UnregisterClient(key, conn);
     closesocket(s);
+    conn->closed.store(true);
+    g_connWaitCv.notify_all();
 }
 
 void AcceptThread() {
-    while (true) {
+    // 阻塞 accept，不轮询；监听 socket 被关闭时 accept 返回错误并退出。
+    while (g_listen != INVALID_SOCKET) {
         sockaddr_in a{};
         int al = sizeof(a);
         SOCKET s = accept(g_listen, (sockaddr*)&a, &al);
         if (s == INVALID_SOCKET) {
-            if (!g_jyRun.load()) break;
+            if (g_listen == INVALID_SOCKET) break;
+            Sleep(50);
             continue;
         }
         std::thread(ClientThread, s).detach();

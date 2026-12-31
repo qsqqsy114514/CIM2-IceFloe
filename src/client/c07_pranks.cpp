@@ -24,17 +24,64 @@
 
 #include "client_app.h"
 
-// 故弄玄虚（v2）：本人看如常桌面，任何截屏/录屏里都是黑屏
-// 原理：把当前桌面抓成快照铺在全屏点击穿透窗口上（物理显示 = 静态桌面，
-// 看起来完全透明、毫无异常），再挂 WDA_MONITOR（一级反截屏）——
-// 窗口内容只允许出现在物理显示器上，任何捕获路径拿到的都是黑块。
-// 老版用 colorkey 全透明 + WDA_MONITOR，layered 窗口上 affinity 不生效，
-// 截屏出来是真透明，直接露馅；快照法不受此限制。
+// 故弄玄虚（v3）：本人看如常桌面，任何截屏/录屏里都是纯黑
+// 两层窗口：
+//   底层 IceFloeGhostBlack：全屏纯黑置顶窗（不做 WDA）；
+//   上层 IceFloeGhost：全屏点击穿透的桌面快照（alpha=255，WDA_EXCLUDEFROMCAPTURE）。
+// 物理显示：上层快照 100% 盖住黑底，本人看到的是触发瞬间的正常桌面（画面静止，
+//   键鼠点击穿透，真实操作在背后照常进行，停止后恢复）。
+// 屏幕捕获：上层被 WDA_EXCLUDEFROMCAPTURE 排除——Win10 2004+/Win11 下是“透出下层”，
+//   老系统是黑块——两种都落到下面的纯黑窗，所以截屏/录屏恒为纯黑。
+// 之前失效根因（已在 Win10 19043 / Win11 实测）：
+//   1) 单个 layered 窗 + WDA_MONITOR 在 Win10 2004+ 上捕获时是“透出背后真实桌面”，
+//      不是黑块，看起来就跟没开一样；
+//   2) 与 WS_EX_TOOLWINDOW（任务栏隐藏）无关：带/不带 TOOLWINDOW 的探针结果完全一致；
+//   3) 不再周期性重抓快照：重抓必须把黑底临时设成 EXCLUDE 来“看穿”自己，而 DWM
+//      切换有延迟，实测每次重抓都会有约 50~100ms 在捕获里露出真桌面；改为静态快照后
+//      捕获里 100% 纯黑。
 // ---------------------------------------------------------------------------
+static HWND    g_ghostBlackWnd = nullptr;
 static HBITMAP g_ghostBmp = nullptr;
 static HDC     g_ghostDC = nullptr;
 static int     g_ghostBW = 0, g_ghostBH = 0;
 
+static bool GhostOsSupportsExclude() {
+    // WDA_EXCLUDEFROMCAPTURE 自 Windows 10 2004 (build 19041) 起支持
+    typedef LONG (WINAPI* RtlGetVersionFn)(PRTL_OSVERSIONINFOW);
+    RtlGetVersionFn fn = (RtlGetVersionFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    if (!fn) return false;
+    RTL_OSVERSIONINFOW vi{};
+    vi.dwOSVersionInfoSize = sizeof(vi);
+    if (fn(&vi) != 0) return false;
+    if (vi.dwMajorVersion > 10) return true;
+    if (vi.dwMajorVersion < 10) return false;
+    return vi.dwBuildNumber >= 19041;
+}
+
+LRESULT CALLBACK GhostBlackProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_ERASEBKGND) {
+        RECT rc{};
+        GetClientRect(h, &rc);
+        HBRUSH b = CreateSolidBrush(RGB(0, 0, 0));
+        FillRect((HDC)wp, &rc, b);
+        DeleteObject(b);
+        return 1;
+    }
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc{};
+        GetClientRect(h, &rc);
+        HBRUSH b = CreateSolidBrush(RGB(0, 0, 0));
+        FillRect(dc, &rc, b);
+        DeleteObject(b);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+// 在两层窗口显示之前抓一帧真实桌面作为快照
 static void GhostGrab() {
     int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
     int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -48,6 +95,7 @@ static void GhostGrab() {
     if (mem && bmp) {
         HGDIOBJ old = SelectObject(mem, bmp);
         BitBlt(mem, 0, 0, w, hgt, sdc, x, y, SRCCOPY);
+        GdiFlush();
         SelectObject(mem, old);
         if (g_ghostDC) DeleteDC(g_ghostDC);
         if (g_ghostBmp) DeleteObject(g_ghostBmp);
@@ -82,16 +130,6 @@ LRESULT CALLBACK GhostProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         EndPaint(h, &ps);
         return 0;
     }
-    case WM_TIMER:
-        if (g_ghostOn.load() && g_ghostWnd) {
-            // 重抓快照让“假桌面”保持实时；抓屏瞬间临时关掉 affinity，
-            // 否则会把自己抓成黑块（affinity 对读屏同样生效）
-            SetWindowDisplayAffinity(h, WDA_NONE);
-            GhostGrab();
-            SetWindowDisplayAffinity(h, WDA_MONITOR);
-            InvalidateRect(h, nullptr, FALSE);
-        }
-        return 0;
     default:
         break;
     }
@@ -104,25 +142,51 @@ static void StartGhost() {
     int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     int hgt = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (w <= 0 || hgt <= 0) {
+        g_ghostOn.store(false);
+        return;
+    }
+    // 先抓快照（此时两层窗口都还没显示，抓到的必然是真桌面）
+    GhostGrab();
+
+    // 底层纯黑窗（尺寸与虚拟屏幕一致，捕获时兜底成纯黑）
+    HWND hb = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"IceFloeGhostBlack", L"", WS_POPUP, x, y, w, hgt,
+        nullptr, nullptr, g_inst, nullptr);
+    if (!hb) {
+        if (g_ghostDC) { DeleteDC(g_ghostDC); g_ghostDC = nullptr; }
+        if (g_ghostBmp) { DeleteObject(g_ghostBmp); g_ghostBmp = nullptr; }
+        g_ghostOn.store(false);
+        return;
+    }
+    g_ghostBlackWnd = hb;
+
+    // 上层：全屏点击穿透的桌面快照
     HWND h = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
             WS_EX_TOOLWINDOW,
         L"IceFloeGhost", L"", WS_POPUP, x, y, w, hgt,
         nullptr, nullptr, g_inst, nullptr);
     if (!h) {
+        DestroyWindow(hb);
+        g_ghostBlackWnd = nullptr;
+        if (g_ghostDC) { DeleteDC(g_ghostDC); g_ghostDC = nullptr; }
+        if (g_ghostBmp) { DeleteObject(g_ghostBmp); g_ghostBmp = nullptr; }
         g_ghostOn.store(false);
         return;
     }
     // 鼠标穿透：WS_EX_TRANSPARENT 只有配合 WS_EX_LAYERED 才对其它进程的
-    // 窗口生效（老版用 WM_NCHITTEST 返回 HTTRANSPARENT，只对同线程窗口有效，
-    // 结果把整个桌面点不动了）。alpha=255 保持完全不透明，不影响反截屏。
+    // 窗口生效。alpha=255 保持完全不透明；上层只为本人显示快照，对捕获一律排除。
     SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA);
-    GhostGrab();                            // 窗口未显示前抓第一帧，绝不会抓到自己
-    SetWindowDisplayAffinity(h, WDA_MONITOR);
-    ShowWindow(h, SW_SHOWNOACTIVATE);
-    UpdateWindow(h);
-    SetTimer(h, 1, 400, nullptr);           // 400ms 刷新一次假桌面
+    if (!GhostOsSupportsExclude() ||
+        !SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE))
+        SetWindowDisplayAffinity(h, WDA_MONITOR);   // 仅旧系统（< Win10 2004）退回
+
     g_ghostWnd = h;
+    ShowWindow(hb, SW_SHOWNOACTIVATE);              // 先铺黑底
+    ShowWindow(h, SW_SHOWNOACTIVATE);               // 快照盖住黑底
+    UpdateWindow(h);
 }
 
 static void StopGhost() {
@@ -130,8 +194,12 @@ static void StopGhost() {
     if (g_ghostWnd) {
         HWND h = g_ghostWnd;
         g_ghostWnd = nullptr;
-        KillTimer(h, 1);
         DestroyWindow(h);
+    }
+    if (g_ghostBlackWnd) {
+        HWND hb = g_ghostBlackWnd;
+        g_ghostBlackWnd = nullptr;
+        DestroyWindow(hb);
     }
     if (g_ghostDC) { DeleteDC(g_ghostDC); g_ghostDC = nullptr; }
     if (g_ghostBmp) { DeleteObject(g_ghostBmp); g_ghostBmp = nullptr; }
@@ -394,6 +462,7 @@ static BOOL CALLBACK CloseWindowByTitle(HWND h, LPARAM lp) {
 }
 
 void StopPranks() {
+    if (g_ui) KillTimer(g_ui, TIMER_PRANK_AUTO);
     g_prankCancel.store(true);
     if (g_prankThread.joinable()) g_prankThread.join();
     g_prankCancel.store(false);
@@ -404,18 +473,6 @@ void StopPranks() {
     ClearDesktopBomb();
     fx::StopAll();
     EnumWindows(CloseWindowByTitle, (LPARAM)L"系统错误");
-}
-
-static void AutoStopLater(int kind, int ms) {
-    std::thread([kind, ms] {
-        Sleep(ms > 0 ? ms : 1);
-        switch (kind) {
-        case PRANK_GHOST: StopGhost(); break;
-        case PRANK_STUBBORN: StopStubborn(); break;
-        case PRANK_PRISON: StopPrison(); break;
-        default: break;
-        }
-    }).detach();
 }
 
 // ---------------------------------------------------------------------------
@@ -509,20 +566,22 @@ void StartPrank(int kind, int durMs, int param) {
         StartFreeze(param > 0 ? param : 30);
         return;
     }
+    // 定时收尾统一交给 UI 线程的单一定时器（TIMER_PRANK_AUTO，在 ClientProc 的 WM_TIMER 里
+    // 调 StopPranks）：StartPrank 开头已 StopPranks 并清掉旧定时器，重开不会提前关掉新实例；
+    // 窗口销毁始终发生在创建它的 UI 线程，不会出现跨线程 DestroyWindow 失效。
     if (kind == PRANK_GHOST) {
         StartGhost();
-        PumpMessages(durMs > 0 ? durMs : 3600000);  // 泵消息驱动快照刷新
-        StopGhost();                                // 同线程收尾，避免跨线程销毁
+        if (g_ui) SetTimer(g_ui, TIMER_PRANK_AUTO, (UINT)(durMs > 0 ? durMs : 3600000), nullptr);
         return;
     }
     if (kind == PRANK_STUBBORN) {
         StartStubborn();
-        if (durMs > 0) AutoStopLater(kind, durMs);
+        if (durMs > 0 && g_ui) SetTimer(g_ui, TIMER_PRANK_AUTO, (UINT)durMs, nullptr);
         return;
     }
     if (kind == PRANK_PRISON) {
         StartPrison();
-        if (durMs > 0) AutoStopLater(kind, durMs);
+        if (durMs > 0 && g_ui) SetTimer(g_ui, TIMER_PRANK_AUTO, (UINT)durMs, nullptr);
         return;
     }
     if (kind == PRANK_DESKTOP) {
@@ -530,8 +589,11 @@ void StartPrank(int kind, int durMs, int param) {
         return;
     }
 
-    if (durMs <= 0) durMs = (kind == PRANK_BLACKOUT) ? 15000 :
-                            (kind == PRANK_IMAGE || kind == PRANK_BSOD) ? 10000 : 30000;
+    // 时长语义：上帝之鞭 0 = 完整播放一遍（交给 fx::RunWrath 的默认完整时长）；
+    // 其余效果 0 = 各自默认时长。
+    if (durMs <= 0 && kind != PRANK_WRATH)
+        durMs = (kind == PRANK_BLACKOUT) ? 15000 :
+                (kind == PRANK_IMAGE || kind == PRANK_BSOD) ? 10000 : 30000;
 
     g_prankThread = std::thread([kind, durMs] {
         switch (kind) {
@@ -546,9 +608,9 @@ void StartPrank(int kind, int durMs, int param) {
             g_fakeImage = LoadPngResource(L"MINECRAFT");
             break;
         case PRANK_BSOD:
-            // 蓝屏死机降临：复用自研假蓝屏（纯 GDI 自适应 + 假二维码，不再拉伸 PNG）
+            // 蓝屏死机：复用自研假蓝屏（纯 GDI 自适应 + 假二维码，不再拉伸 PNG）
             fx::ShowBsodAsync(durMs > 0 ? durMs : 10000,
-                              L"DRIVER_IRQL_NOT_LESS_OR_EQUAL (0x000000D1)",
+                              L"YOU ARE HACKED",
                               []() { return g_prankCancel.load() || !g_running.load(); });
             return;
         default:

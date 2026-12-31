@@ -26,7 +26,9 @@ namespace cim {
 
 // 协议魔数: 'CIM2'
 constexpr uint32_t kMagic = 0x324D4943u;
-constexpr uint32_t kMaxPayload = 64u * 1024u * 1024u;
+// 单条消息上限：屏幕 JPEG（1080p 高画质）约 0.3~1MB，文件块 64KB 级，
+// 8MB 足够用；旧值 64MB 会让任何一个连接在收包前就申请 64MB 内存。
+constexpr uint32_t kMaxPayload = 8u * 1024u * 1024u;
 
 enum MsgType : uint8_t {
     MSG_HELLO        = 1,   // C->S: 主机名\n系统信息\nDESKTOP:<桌面路径>
@@ -153,6 +155,20 @@ inline bool RecvAll(SOCKET s, char* data, int len) {
         len -= n;
     }
     return true;
+}
+
+// 开启 TCP 保活：半开连接（拔网线/虚拟机挂起/对端崩溃）约 45 秒内被系统回收，
+// 正常空闲连接由对端协议栈应答保活探测，不会误断。
+inline void EnableTcpKeepAlive(SOCKET s, unsigned long idleMs = 15000, unsigned long intervalMs = 3000) {
+    BOOL on = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&on), sizeof(on));
+    struct KeepAliveVals { unsigned long onoff; unsigned long keepalivetime; unsigned long keepaliveinterval; } vals;
+    vals.onoff = 1;
+    vals.keepalivetime = idleMs;
+    vals.keepaliveinterval = intervalMs;
+    DWORD bytes = 0;
+    const DWORD kSioKeepAliveVals = 0x98000009u;
+    WSAIoctl(s, kSioKeepAliveVals, &vals, sizeof(vals), nullptr, 0, &bytes, nullptr, nullptr);
 }
 
 inline bool SendMsg(SOCKET s, uint8_t type, const void* payload, uint32_t len) {

@@ -55,6 +55,7 @@
 
 #include "protocol.h"
 #include "src/fx/fx_api.h"
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -78,6 +79,7 @@
 #include <windowsx.h>
 #include <objidl.h>
 #include <gdiplus.h>
+#include <iphlpapi.h>
 using namespace cim;
 #define IDC_LIST            1001
 #define IDC_LOG             1002
@@ -116,6 +118,7 @@ using namespace cim;
 #define IDC_CHAT_LOG        3301
 #define IDC_CHAT_IN         3302
 #define IDC_CHAT_SEND       3303
+#define IDC_CHAT_RENAME     3304
 #define IDC_TOOL_PRANK_1    3701
 #define IDC_TOOL_ESC_1      3721
 #define IDC_TOOL_DUR        3740
@@ -150,6 +153,7 @@ using namespace cim;
 #define IDC_SET_COMDPORT    2604
 #define IDC_SET_SAVE        2605
 #define IDC_SET_CLOSE       2606
+#define IDC_SET_NIC         2607
 #define IDC_PROMPT_EDIT     3801
 #define IDC_PROMPT_OK       3802
 #define IDC_PROMPT_CANCEL   3803
@@ -185,6 +189,7 @@ struct ClientConn {
     std::string host;
     std::string sysinfo;
     std::string desktop;
+    std::string chatName;   // 学生端通过 MSG_ROOM_CTRL 自报的聊天室名字
     std::mutex metaMu;
 
     std::mutex sendMu;
@@ -197,6 +202,11 @@ struct ClientConn {
     bool dlActive = false;
     bool dlOpenAfter = false;
     std::wstring dlSavePath;
+};
+
+struct NicAddr {
+    std::string  ip;
+    std::wstring name;   // 网卡友好名
 };
 
 struct FileEntry {
@@ -218,6 +228,7 @@ struct PromptCtx {
 void AcceptThread();
 void AppendChatText(const std::wstring& text);
 void ApplyAntiCapture(HWND h);
+void ApplyAntiCaptureAll();
 void ApplyDarkControlTheme(HWND h);
 void ApplyMainFonts();
 LRESULT CALLBACK ChatProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
@@ -238,6 +249,8 @@ std::shared_ptr<ClientConn> GetClient(int idx);
 UINT GetDpiForWindowSafe(HWND h);
 std::wstring GetExeDir();
 std::string GetLocalIPv4();
+std::vector<NicAddr> EnumLocalIPv4();
+void SetSelectedLocalIp(const std::string& ip);
 void HandleMainCommand(int id);
 void HttpServerThread();
 void InitDpiAwareness();
@@ -259,8 +272,14 @@ void OpenSettingsWindow();
 void PopulateFileList(const std::string& data);
 void PopulateProcList(const std::string& data);
 void PostLog(const std::string& text, bool replace);
+bool PromptTextEx(HWND owner, const wchar_t* title, const wchar_t* label,
+                  const std::wstring& initial, std::wstring& out);
+void PruneDeadClients();
+void UpdateChatWindowTitle();
+std::string ClientDisplayName(const std::shared_ptr<ClientConn>& c);
 LRESULT CALLBACK PrankProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 bool PrepareDeployFile();
+void ResetDeployFile();
 LRESULT CALLBACK PromptProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 void RefreshClientList();
 bool RequireClient(const std::shared_ptr<ClientConn>& c);
@@ -328,6 +347,8 @@ extern HINSTANCE g_inst;
 extern HWND g_list;
 extern SOCKET g_listen;
 extern std::string g_localIp;
+extern std::string g_localIpSel;      // 设置里选定的网卡 IP（空 = 自动/默认路由）
+extern std::mutex g_localIpMu;
 extern HWND g_log;
 extern std::string g_logBuf;
 extern std::mutex g_logMu;

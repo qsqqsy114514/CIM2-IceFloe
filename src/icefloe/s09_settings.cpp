@@ -100,13 +100,10 @@ void LoadSettings() {
             type == REG_DWORD)
             out = v;
     };
-    DWORD ac = g_antiCapture.load() ? 1 : 0, ds = g_discovery.load() ? 1 : 0;
-    DWORD ad = g_autoDeploy.load() ? 1 : 0, port = (DWORD)g_port;
+    DWORD ac = g_antiCapture.load() ? 1 : 0, port = (DWORD)g_port;
     DWORD sp = (DWORD)(int32_t)g_scrPreset.load();
     DWORD iv = (DWORD)g_scrIv, q = (DWORD)g_scrQ, mw = (DWORD)g_scrMw;
     rd(L"AntiCapture", ac, ac);
-    rd(L"Discovery", ds, ds);
-    rd(L"AutoDeploy", ad, ad);
     rd(L"Port", port, port);
     rd(L"ScreenPreset", sp, sp);
     rd(L"ScreenIv", iv, iv);
@@ -122,8 +119,6 @@ void LoadSettings() {
     }
     RegCloseKey(k);
     g_antiCapture.store(ac != 0);
-    g_discovery.store(ds != 0);
-    g_autoDeploy.store(ad != 0);
     int spv = (int32_t)sp;
     g_scrPreset.store(spv >= -1 && spv <= 2 ? spv : 0);
     if (iv >= 10 && iv <= 1000) g_scrIv = (int)iv;
@@ -141,8 +136,6 @@ static void SaveSettings() {
         RegSetValueExW(k, name, 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
     };
     wr(L"AntiCapture", g_antiCapture.load() ? 1 : 0);
-    wr(L"Discovery", g_discovery.load() ? 1 : 0);
-    wr(L"AutoDeploy", g_autoDeploy.load() ? 1 : 0);
     wr(L"Port", (DWORD)g_port);
     wr(L"ScreenPreset", (DWORD)(int32_t)g_scrPreset.load());
     wr(L"ScreenIv", (DWORD)g_scrIv);
@@ -169,24 +162,18 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         CreateWindowExW(0, L"BUTTON", L"反截屏保护（窗口在截屏中完全不可见）",
             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, Dp(16), Dp(16), Dp(360), Dp(24),
             h, (HMENU)3001, g_inst, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"主动发现（解析极域组播宣告，自动列出学生）",
-            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, Dp(16), Dp(48), Dp(420), Dp(24),
-            h, (HMENU)3002, g_inst, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"自动投递客户端（新学生出现时自动上线）",
-            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, Dp(16), Dp(80), Dp(420), Dp(24),
-            h, (HMENU)3005, g_inst, nullptr);
         CreateWindowExW(0, L"STATIC", L"服务端口（重启后生效）：",
-            WS_CHILD | WS_VISIBLE, Dp(16), Dp(118), Dp(180), Dp(22), h, nullptr, g_inst, nullptr);
+            WS_CHILD | WS_VISIBLE, Dp(16), Dp(54), Dp(180), Dp(22), h, nullptr, g_inst, nullptr);
         wchar_t pb[16];
         wsprintfW(pb, L"%d", g_port);
         CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", pb, WS_CHILD | WS_VISIBLE | ES_NUMBER,
-            Dp(200), Dp(114), Dp(90), Dp(26), h, (HMENU)3003, g_inst, nullptr);
+            Dp(200), Dp(50), Dp(90), Dp(26), h, (HMENU)3003, g_inst, nullptr);
         CreateWindowExW(0, L"STATIC", L"屏幕画质预设：",
-            WS_CHILD | WS_VISIBLE, Dp(16), Dp(152), Dp(180), Dp(22), h, nullptr, g_inst, nullptr);
+            WS_CHILD | WS_VISIBLE, Dp(16), Dp(88), Dp(180), Dp(22), h, nullptr, g_inst, nullptr);
         {
             HWND combo = CreateWindowExW(0, L"COMBOBOX", L"",
                 WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-                Dp(200), Dp(148), Dp(240), Dp(200), h, (HMENU)3006, g_inst, nullptr);
+                Dp(200), Dp(84), Dp(240), Dp(200), h, (HMENU)3006, g_inst, nullptr);
             SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)L"高（1080p · 30fps）");
             SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)L"中（1600 · 15fps）");
             SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)L"低（1280 · 8fps）");
@@ -196,34 +183,34 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(combo, CB_SETCURSEL, cur == -1 ? 3 : cur, 0);
         }
         CreateWindowExW(0, L"STATIC", L"自定义参数：",
-            WS_CHILD | WS_VISIBLE, Dp(16), Dp(188), Dp(180), Dp(22), h, nullptr, g_inst, nullptr);
+            WS_CHILD | WS_VISIBLE, Dp(16), Dp(124), Dp(180), Dp(22), h, nullptr, g_inst, nullptr);
         {
             wchar_t b1[16], b2[16], b3[16];
             wsprintfW(b1, L"%d", g_scrIv);
             wsprintfW(b2, L"%d", g_scrQ);
             wsprintfW(b3, L"%d", g_scrMw);
             CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", b1, WS_CHILD | WS_VISIBLE | ES_NUMBER,
-                Dp(200), Dp(184), Dp(60), Dp(26), h, (HMENU)3007, g_inst, nullptr);
+                Dp(200), Dp(120), Dp(60), Dp(26), h, (HMENU)3007, g_inst, nullptr);
             CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", b2, WS_CHILD | WS_VISIBLE | ES_NUMBER,
-                Dp(268), Dp(184), Dp(60), Dp(26), h, (HMENU)3008, g_inst, nullptr);
+                Dp(268), Dp(120), Dp(60), Dp(26), h, (HMENU)3008, g_inst, nullptr);
             CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", b3, WS_CHILD | WS_VISIBLE | ES_NUMBER,
-                Dp(336), Dp(184), Dp(70), Dp(26), h, (HMENU)3009, g_inst, nullptr);
+                Dp(336), Dp(120), Dp(70), Dp(26), h, (HMENU)3009, g_inst, nullptr);
         CreateWindowExW(0, L"STATIC", L"帧间隔ms / 质量 / 最大宽（选「自定义」时生效）",
-            WS_CHILD | WS_VISIBLE, Dp(200), Dp(212), Dp(320), Dp(20), h, nullptr, g_inst, nullptr);
+            WS_CHILD | WS_VISIBLE, Dp(200), Dp(148), Dp(320), Dp(20), h, nullptr, g_inst, nullptr);
         }
         // 本机网卡 / IP 选择：多网卡环境（如装了 VMware 后的 VMnet1/VMnet8）下，
         // 自动猜的 IP 不保证能通到学生机，这里手动指定组播与投递使用哪块网卡
         CreateWindowExW(0, L"STATIC", L"本机网卡 / IP（组播收发、投递下载地址、客户端回连都走这块网卡）：",
-            WS_CHILD | WS_VISIBLE, Dp(16), Dp(248), Dp(460), Dp(22), h, nullptr, g_inst, nullptr);
+            WS_CHILD | WS_VISIBLE, Dp(16), Dp(184), Dp(460), Dp(22), h, nullptr, g_inst, nullptr);
         {
             HWND nic = CreateWindowExW(0, L"COMBOBOX", L"",
                 WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-                Dp(16), Dp(274), Dp(460), Dp(240), h, (HMENU)3010, g_inst, nullptr);
+                Dp(16), Dp(210), Dp(460), Dp(240), h, (HMENU)3010, g_inst, nullptr);
             g_setNics = EnumLocalIPv4();
             std::string cur;
             { std::lock_guard<std::mutex> lk(g_localIpMu); cur = g_localIp; }
-            std::wstring autoItem = L"自动选择（按学生网段/极域组播，当前：" +
-                                    Utf8ToWide(AutoSelectClassroomNic()) + L"）";
+            std::wstring autoItem = L"自动（默认路由出口，当前：" +
+                                    Utf8ToWide(GetLocalIPv4()) + L"）";
             SendMessageW(nic, CB_ADDSTRING, 0, (LPARAM)autoItem.c_str());
             int sel = 0;
             for (size_t i = 0; i < g_setNics.size(); ++i) {
@@ -237,12 +224,10 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(nic, CB_SETCURSEL, sel, 0);
         }
         CreateWindowExW(0, L"BUTTON", L"保存", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-            Dp(16), Dp(320), Dp(90), Dp(32), h, (HMENU)3004, g_inst, nullptr);
+            Dp(16), Dp(256), Dp(90), Dp(32), h, (HMENU)3004, g_inst, nullptr);
         CreateWindowExW(0, L"BUTTON", L"关闭", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-            Dp(116), Dp(320), Dp(90), Dp(32), h, (HMENU)IDCANCEL, g_inst, nullptr);
+            Dp(116), Dp(256), Dp(90), Dp(32), h, (HMENU)IDCANCEL, g_inst, nullptr);
         SendMessageW(GetDlgItem(h, 3001), BM_SETCHECK, g_antiCapture ? BST_CHECKED : BST_UNCHECKED, 0);
-        SendMessageW(GetDlgItem(h, 3002), BM_SETCHECK, g_discovery ? BST_CHECKED : BST_UNCHECKED, 0);
-        SendMessageW(GetDlgItem(h, 3005), BM_SETCHECK, g_autoDeploy ? BST_CHECKED : BST_UNCHECKED, 0);
         // 统一字体：所有控件使用与主界面按钮相同的 g_fontUI
         EnumChildWindows(h, SetFontChildProc, (LPARAM)g_fontUI);
         return 0;
@@ -268,8 +253,6 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
         if (LOWORD(wp) == 3004) {
             g_antiCapture = SendDlgItemMessageW(h, 3001, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            g_discovery = SendDlgItemMessageW(h, 3002, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            g_autoDeploy = SendDlgItemMessageW(h, 3005, BM_GETCHECK, 0, 0) == BST_CHECKED;
             wchar_t pb[16] = {0};
             GetWindowTextW(GetDlgItem(h, 3003), pb, 16);
             int p = _wtoi(pb);
@@ -326,9 +309,7 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             } else {
                 if (g_main) SetWindowDisplayAffinity(g_main, WDA_NONE);
             }
-            LogW(L"[设置] 已保存（自动投递：" +
-                 std::wstring(g_autoDeploy.load() ? L"开" : L"关") + L"，本机 IP：" +
-                 Utf8ToWide(GetLocalIPv4()) + L"）");
+            LogW(L"[设置] 已保存（本机 IP：" + Utf8ToWide(GetLocalIPv4()) + L"）");
         } else if (LOWORD(wp) == IDCANCEL) {
             DestroyWindow(h);
         }
@@ -349,7 +330,7 @@ void OpenSettings() {
     if (g_setWnd) { SetForegroundWindow(g_setWnd); return; }
     g_setWnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"IceFloeSettings", L"IceFloe - 设置",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT,
-        Dp(500), Dp(420), g_main, nullptr, g_inst, nullptr);
+        Dp(500), Dp(360), g_main, nullptr, g_inst, nullptr);
     if (g_setWnd) {
         ShowWindow(g_setWnd, SW_SHOW);
         SetForegroundWindow(g_setWnd);

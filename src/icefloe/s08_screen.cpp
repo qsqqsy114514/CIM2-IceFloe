@@ -179,34 +179,36 @@ LRESULT CALLBACK ScreenProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         DrawRounded(mem, card, Dp(8), kCard, kBorder, 1);
         RECT imgRc{card.left + Dp(8), card.top + Dp(8),
                    card.right - Dp(8), card.bottom - Dp(8)};
-        HBITMAP frame = nullptr;
+        // 整段取帧 + 绘制都持 g_scrMu：网络线程替换位图时必须等这次绘制结束，
+        // 不会出现 HBITMAP 在 StretchBlt 中途被 DeleteObject 的释放后使用。
+        bool haveFrame = false;
         {
             std::lock_guard<std::mutex> lk(g_scrMu);
-            frame = g_scrBmp;
-        }
-        if (frame) {
-            HDC fdc = CreateCompatibleDC(mem);
-            HGDIOBJ oldF = SelectObject(fdc, frame);
-            BITMAP bm{};
-            GetObject(frame, sizeof(bm), &bm);
-            int w = bm.bmWidth, hh = bm.bmHeight;
-            double sx = (double)(imgRc.right - imgRc.left) / w;
-            double sy = (double)(imgRc.bottom - imgRc.top) / hh;
-            double sc = (std::min)(sx, sy);
-            int dw = (int)(w * sc), dh = (int)(hh * sc);
-            int ox = imgRc.left + ((imgRc.right - imgRc.left) - dw) / 2;
-            int oy = imgRc.top + ((imgRc.bottom - imgRc.top) - dh) / 2;
-            // 记录画面实际绘制区域，供键鼠坐标归一化映射使用
-            {
-                std::lock_guard<std::mutex> lk(g_scrMu);
-                g_scrImgRect = {ox, oy, ox + dw, oy + dh};
+            if (g_scrBmp) {
+                HDC fdc = CreateCompatibleDC(mem);
+                HGDIOBJ oldF = SelectObject(fdc, g_scrBmp);
+                BITMAP bm{};
+                GetObjectW(g_scrBmp, sizeof(bm), &bm);
+                int w = bm.bmWidth, hh = bm.bmHeight;
+                if (w > 0 && hh > 0) {
+                    double sx = (double)(imgRc.right - imgRc.left) / w;
+                    double sy = (double)(imgRc.bottom - imgRc.top) / hh;
+                    double sc = (std::min)(sx, sy);
+                    int dw = (int)(w * sc), dh = (int)(hh * sc);
+                    int ox = imgRc.left + ((imgRc.right - imgRc.left) - dw) / 2;
+                    int oy = imgRc.top + ((imgRc.bottom - imgRc.top) - dh) / 2;
+                    // 记录画面实际绘制区域，供键鼠坐标归一化映射使用
+                    g_scrImgRect = {ox, oy, ox + dw, oy + dh};
+                    SetStretchBltMode(mem, HALFTONE);
+                    SetBrushOrgEx(mem, 0, 0, nullptr);
+                    StretchBlt(mem, ox, oy, dw, dh, fdc, 0, 0, w, hh, SRCCOPY);
+                    haveFrame = true;
+                }
+                SelectObject(fdc, oldF);
+                DeleteDC(fdc);
             }
-            SetStretchBltMode(mem, HALFTONE);
-            SetBrushOrgEx(mem, 0, 0, nullptr);
-            StretchBlt(mem, ox, oy, dw, dh, fdc, 0, 0, w, hh, SRCCOPY);
-            SelectObject(fdc, oldF);
-            DeleteDC(fdc);
-        } else {
+        }
+        if (!haveFrame) {
             SetBkMode(mem, TRANSPARENT);
             SetTextColor(mem, kMuted);
             DrawTextW(mem, L"等待画面…", -1, &imgRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -342,9 +344,10 @@ LRESULT CALLBACK ScreenProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             std::lock_guard<std::mutex> lk(g_scrMu);
             g_scrImgRect = {0, 0, 0, 0};
             if (g_scrBmp) { DeleteObject(g_scrBmp); g_scrBmp = nullptr; }
+            g_scrWnd = nullptr;
+            g_scrIp.clear();
+            g_scrConn.reset();
         }
-        g_scrWnd = nullptr;
-        g_scrConn.reset();
         return 0;
     default:
         break;
@@ -367,28 +370,44 @@ void OpenScreenFor(const std::string& ip) {
             L"提示", MB_ICONINFORMATION | MB_TOPMOST);
         return;
     }
-    if (g_scrWnd) {
-        SendMessageW(g_scrWnd, WM_CLOSE, 0, 0);
+    HWND oldWnd = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_scrMu);
+        oldWnd = g_scrWnd;
     }
-    g_scrIp = ip;
-    g_scrConn = c;
-    if (!g_scrConn) {
+    if (oldWnd) {
+        SendMessageW(oldWnd, WM_CLOSE, 0, 0);
+    }
+    if (!c) {
         MessageBoxW(g_main, L"连接已断开。", L"提示", MB_ICONINFORMATION | MB_TOPMOST);
         return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_scrMu);
+        g_scrIp = ip;
+        g_scrConn = c;
     }
     // 切换目标：复位键鼠控制状态（新窗口的开关默认为未勾选）
     g_scrControl.store(false);
     g_scrBlock.store(false);
     g_pendMove = false;
     g_lastX = g_lastY = 0xFFFF;
-    g_scrWnd = CreateWindowExW(WS_EX_TOPMOST, L"IceFloeScreen",
+    HWND hw = CreateWindowExW(WS_EX_TOPMOST, L"IceFloeScreen",
         (L"IceFloe - 屏幕监视 " + Utf8ToWide(ip)).c_str(),
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, Dp(960), Dp(600),
         g_main, nullptr, g_inst, nullptr);
-    if (g_scrWnd) {
-        ShowWindow(g_scrWnd, SW_SHOW);
-        SetForegroundWindow(g_scrWnd);
-        SetFocus(g_scrWnd);
+    {
+        std::lock_guard<std::mutex> lk(g_scrMu);
+        g_scrWnd = hw;
+        if (!hw) {
+            g_scrIp.clear();
+            g_scrConn.reset();
+        }
+    }
+    if (hw) {
+        ShowWindow(hw, SW_SHOW);
+        SetForegroundWindow(hw);
+        SetFocus(hw);
     }
 }
 

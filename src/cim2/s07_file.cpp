@@ -179,8 +179,8 @@ LRESULT CALLBACK PromptProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-static bool PromptText(HWND owner, const wchar_t* title, const wchar_t* label,
-                       const std::wstring& initial, std::wstring& out) {
+bool PromptTextEx(HWND owner, const wchar_t* title, const wchar_t* label,
+                  const std::wstring& initial, std::wstring& out) {
     PromptCtx ctx;
     ctx.value = initial;
     ctx.label = label;
@@ -242,7 +242,7 @@ static void FileRenameIndex(int idx) {
     if (idx < 0 || idx >= (int)g_fileEntries.size()) return;
     const FileEntry& e = g_fileEntries[(size_t)idx];
     std::wstring name;
-    if (!PromptText(g_fileWnd, L"重命名", L"请输入新的名称：",
+    if (!PromptTextEx(g_fileWnd, L"重命名", L"请输入新的名称：",
                     Utf8ToWide(e.name), name))
         return;
     if (!ValidName(name)) {
@@ -285,7 +285,7 @@ static void FilePaste() {
 
 static void FileNewFolder() {
     std::wstring name;
-    if (!PromptText(g_fileWnd, L"新建文件夹", L"文件夹名称：",
+    if (!PromptTextEx(g_fileWnd, L"新建文件夹", L"文件夹名称：",
                     L"新建文件夹", name))
         return;
     if (!ValidName(name)) {

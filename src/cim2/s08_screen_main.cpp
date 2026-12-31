@@ -370,7 +370,7 @@ void CreateMainControls(HWND h) {
     static const wchar_t* texts[10] = {
         L"情报收集", L"文件掠夺", L"屏幕渗透", L"加密信道",
         L"幻灵攻击", L"枷锁粉碎", L"进程猎杀", L"入侵主机",
-        L"核心配置", L"切断链路"
+        L"设置", L"切断链路"
     };
     static const int ids[10] = {
         IDC_BTN_SYSINFO, IDC_BTN_FILES, IDC_BTN_SCREEN, IDC_BTN_CHAT,

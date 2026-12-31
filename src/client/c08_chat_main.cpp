@@ -24,6 +24,15 @@
 
 #include "client_app.h"
 
+// 客户端单实例标识：CIM2 与浮冰客户端必须相互独立，避免同开时互相排斥
+#ifdef ICEFLOE_CLIENT
+static const wchar_t* kClientMutex = L"IceFloeClient_SingleInstance_v2";
+static const wchar_t* kClientWndClass = L"IceFloeClientV2";
+#else
+static const wchar_t* kClientMutex = L"CIM2Client_SingleInstance_v2";
+static const wchar_t* kClientWndClass = L"CIM2ClientV2";
+#endif
+
 // 客户端聊天窗口
 // ---------------------------------------------------------------------------
 static std::wstring g_chatName;   // 我的聊天室名字（默认 = 计算机名，可改）
@@ -476,6 +485,12 @@ static LRESULT CALLBACK ClientProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             EndFreeze();
             return 0;
         }
+        if (wp == TIMER_PRANK_AUTO) {
+            KillTimer(h, TIMER_PRANK_AUTO);
+            StopPranks();
+            EndFreeze();
+            return 0;
+        }
         break;
     case WM_CLOSE:
         ShutdownSession();
@@ -543,6 +558,17 @@ static SOCKET ConnectWithTimeout(const addrinfo* addr, int timeoutMs) {
     return s;
 }
 
+// 收到 MSG_BYE 后若 UI 线程被模态框/恶搞窗口卡住，进程可能残留并继续锁住投递目录的 exe。
+// 正常退出由主循环清理完成；超过 4 秒仍未退出则强制结束本进程（不弹窗、不打扰）。
+static void EnsureExitAfterBye() {
+    static std::atomic<bool> started{false};
+    if (started.exchange(true)) return;
+    std::thread([] {
+        Sleep(4000);
+        TerminateProcess(GetCurrentProcess(), 0);
+    }).detach();
+}
+
 static void NetworkThread() {
     char portStr[16];
     std::snprintf(portStr, sizeof(portStr), "%d", g_port);
@@ -585,6 +611,7 @@ static void NetworkThread() {
         }
         int noDelay = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char*)&noDelay, sizeof(noDelay));
+        EnableTcpKeepAlive(s);   // 半开连接（服务端失联/拔网线）由系统保活回收并触发重连
 
         PostStatus("状态: 已连接 " + g_serverText);
 
@@ -738,9 +765,10 @@ static void NetworkThread() {
                 HandleProcOp(payload);
                 break;
             case MSG_BYE:
-                // 服务端主动断开即彻底退出进程，避免托盘残留进程锁住投递目录里的 exe
+                // 服务端主动断开即彻底退出进程，避免残留进程锁住投递目录里的 exe
                 g_running.store(false);
                 if (g_ui) PostMessageW(g_ui, WM_CLOSE, 0, 0);
+                EnsureExitAfterBye();
                 break;
             default:
                 break;
@@ -820,43 +848,107 @@ static void SelfDestructThread() {
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     g_inst = inst;
     g_startTick = GetTickCount64();
+
+    // 隐藏命令行：真终端特效子进程（AllocConsole 打印随机代码流）。
+    // 必须在单实例互斥体之前处理，否则子进程会因已存在实例直接退出。
+    {
+        int argc0 = 0;
+        LPWSTR* argv0 = CommandLineToArgvW(GetCommandLineW(), &argc0);
+        if (argv0 && argc0 > 3 && _wcsicmp(argv0[1], L"--fxconsole") == 0) {
+            int mode = (argc0 > 4) ? _wtoi(argv0[4]) : fx::TERM_CIM2_LAUNCH;
+            fx::ConsoleMode((unsigned)wcstoul(argv0[2], nullptr, 10),
+                            _wtoi(argv0[3]), mode);
+            LocalFree(argv0);
+            return 0;
+        }
+        if (argv0) LocalFree(argv0);
+    }
+
+    // 脱控提权子进程：只做管理员级解禁动作，做完把“生效项数”作为退出码带回，
+    // 不初始化托盘/UI，也不参与单实例互斥体（与上面的 --fxconsole 同理，
+    // 必须排在单实例检查之前）。
+    {
+        int argcE = 0;
+        LPWSTR* argvE = CommandLineToArgvW(GetCommandLineW(), &argcE);
+        if (argvE) {
+            bool isNetUnlock = (argcE > 1 && _wcsicmp(argvE[1], L"--jy-net-unlock") == 0);
+            LocalFree(argvE);
+            if (isNetUnlock) return RunNetworkUnlockCore();
+        }
+    }
+
     SetProcessDPIAware();
 
-    // 单实例保护：投递时下载命令可能重发多次，若运行命令也被重复执行，
-    // 会导致同一台机器多开客户端、彼此抢占服务端会话。这里只允许一个实例。
-    HANDLE hSingle = CreateMutexW(nullptr, TRUE, L"CIM2_IceFloe_Client_SingleInstance");
-    if (hSingle && GetLastError() == ERROR_ALREADY_EXISTS) {
+    // 单实例保护：同一产品只允许一个实例（防止下载/运行命令重复执行导致多开）。
+    // 注意：CIM2 客户端与浮冰客户端必须用【不同的】互斥体与窗口类，
+    // 否则教师机同开 CIM2 + 浮冰时，后投递的那个客户端会因互斥体已存在而静默退出。
+    HANDLE hSingle = CreateMutexW(nullptr, TRUE, kClientMutex);
+    bool existsSame = (hSingle && GetLastError() == ERROR_ALREADY_EXISTS);
+    // 旧版客户端（两产品共用互斥体 CIM2_IceFloe_Client_SingleInstance / 窗口类 IceFloeClient）
+    // 升级接管：只要旧版实例还在，就按重启流程处理。
+    HANDLE hLegacy = OpenMutexW(SYNCHRONIZE, FALSE, L"CIM2_IceFloe_Client_SingleInstance");
+    if (existsSame || hLegacy) {
         int a0 = 0;
         LPWSTR* av0 = CommandLineToArgvW(GetCommandLineW(), &a0);
         bool wantRestart = false;
         for (int i = 1; i < a0; ++i)
             if (_wcsicmp(av0[i], L"/restart") == 0) wantRestart = true;
         if (av0) LocalFree(av0);
+        if (hLegacy) { CloseHandle(hLegacy); hLegacy = nullptr; }
         if (!wantRestart) {
-            CloseHandle(hSingle);
-            return 0;
-        }
-        // 防重启风暴：刚启动 5 秒内的重复 /restart 命令直接忽略，否则多条运行命令
-        // 会让多台实例互相关闭，客户端反复掉线重连。
-        if (GetTickCount64() - g_startTick < 5000) {
-            CloseHandle(hSingle);
-            return 0;
-        }
-        // 重新投递时带 /restart：通知旧实例优雅退出，让新版（含真实 IP 上报）接管。
-        // 旧客户端以随机文件名运行（iXX.exe），按 exe 名匹配不到，必须用窗口类定位。
-        CloseHandle(hSingle);
-        HWND oldUi = FindWindowW(L"IceFloeClient", nullptr);
-        if (oldUi) SendMessageTimeoutW(oldUi, WM_CLOSE, 0, 0,
-                                       SMTO_ABORTIFHUNG, 1500, nullptr);
-        hSingle = nullptr;
-        for (int i = 0; i < 20; ++i) {
-            hSingle = CreateMutexW(nullptr, TRUE, L"CIM2_IceFloe_Client_SingleInstance");
-            if (hSingle && GetLastError() != ERROR_ALREADY_EXISTS) break;
             if (hSingle) CloseHandle(hSingle);
-            hSingle = nullptr;
-            Sleep(100);
+            return 0;
         }
-        if (!hSingle) return 0;
+        // 带 /restart：通知旧实例优雅退出后接管。
+        // 旧客户端以随机文件名运行（iXX.exe），按 exe 名匹配不到，必须用窗口类定位。
+        HWND oldUi = FindWindowW(kClientWndClass, nullptr);
+        if (!oldUi) oldUi = FindWindowW(L"IceFloeClient", nullptr);   // 旧版窗口类
+        DWORD oldPid = 0;
+        if (oldUi) {
+            GetWindowThreadProcessId(oldUi, &oldPid);
+            SendMessageTimeoutW(oldUi, WM_CLOSE, 0, 0, SMTO_ABORTIFHUNG, 1500, nullptr);
+        }
+        auto tryTakeMutex = [&]() -> bool {
+            if (hSingle) { CloseHandle(hSingle); hSingle = nullptr; }
+            HANDLE h = CreateMutexW(nullptr, TRUE, kClientMutex);
+            bool ok = (h && GetLastError() != ERROR_ALREADY_EXISTS);
+            HANDLE hl = OpenMutexW(SYNCHRONIZE, FALSE, L"CIM2_IceFloe_Client_SingleInstance");
+            if (hl) { CloseHandle(hl); ok = false; }   // 旧版实例也必须退干净
+            if (!ok) { if (h) CloseHandle(h); return false; }
+            hSingle = h;
+            return true;
+        };
+        bool taken = false;
+        for (int i = 0; i < 50 && !taken; ++i) {   // 先给旧实例最多 5 秒优雅退出
+            taken = tryTakeMutex();
+            if (!taken) Sleep(100);
+        }
+        if (!taken && oldPid && oldPid != GetCurrentProcessId()) {
+            // 旧实例卡在模态框/恶搞窗口里不响应 WM_CLOSE：直接终止它，保证 /restart 一定接管成功
+            HANDLE hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, oldPid);
+            if (hp) {
+                TerminateProcess(hp, 1);
+                WaitForSingleObject(hp, 2000);
+                CloseHandle(hp);
+            }
+            for (int i = 0; i < 20 && !taken; ++i) {
+                taken = tryTakeMutex();
+                if (!taken) Sleep(100);
+            }
+        }
+        if (!taken) {
+            // 最后诊断：写到临时目录，不弹窗、不影响静默
+            wchar_t tp[MAX_PATH] = {0};
+            if (GetTempPathW(MAX_PATH, tp) > 0) {
+                std::wstring lp = std::wstring(tp) + L"IceFloeClient_restart.log";
+                if (FILE* f = _wfopen(lp.c_str(), L"ab")) {
+                    std::fprintf(f, "restart takeover failed: oldPid=%lu oldUi=%p\n",
+                                 (unsigned long)oldPid, (void*)oldUi);
+                    fclose(f);
+                }
+            }
+            return 0;
+        }
     }
 
     std::string host;
@@ -911,7 +1003,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
 
     struct ClassDef { const wchar_t* name; WNDPROC proc; HBRUSH brush; };
     ClassDef classes[] = {
-        {L"IceFloeClient", ClientProc, (HBRUSH)(COLOR_WINDOW + 1)},
+        {kClientWndClass, ClientProc, (HBRUSH)(COLOR_WINDOW + 1)},
         {L"IceFloeOverlay", OverlayProc, nullptr},
         {L"IceFloeRain", RainProc, nullptr},
         {L"IceFloePrank", PrankProc, nullptr},
@@ -919,6 +1011,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         {L"IceFloeMosaic", MosaicProc, nullptr},
         {L"IceFloeImage", ImageProc, nullptr},
         {L"IceFloeGhost", GhostProc, nullptr},
+        {L"IceFloeGhostBlack", GhostBlackProc, nullptr},
         {L"IceFloeStubborn", StubbornProc, nullptr},
         {L"IceFloePrison", PrisonProc, nullptr},
         {L"IceFloeChat", ChatProc, (HBRUSH)(COLOR_WINDOW + 1)},
@@ -942,7 +1035,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         }
     }
 
-    g_ui = CreateWindowExW(0, L"IceFloeClient", L"IceFloe 客户端",
+    g_ui = CreateWindowExW(0, kClientWndClass, L"IceFloe 客户端",
         WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT,
         460, 200, nullptr, nullptr, inst, nullptr);
     if (!g_ui) {
@@ -961,7 +1054,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     //   - 低级键盘钩子必须装在带消息循环的 UI 线程，所以在主线程启动。
     StartBlackGuard();
 
-    // 默认脱控功能二：客户端运行后即注入广播窗口控制。
+#ifndef ICEFLOE_CLIENT
+    // 默认脱控功能二（CIM2 行为）：客户端运行后即注入广播窗口控制并弹窗提示。
     // BroadcastCtrl.dll 默认行为 = 广播窗口化 + 非置顶；按 ESC 切换 全屏置顶 ↔ 窗口化；
     // 同时它的 BlackGuard 会拦截极域进程内对黑屏窗口的 SetWindowLong/SetWindowPos。
     std::thread([] {
@@ -974,6 +1068,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
                            L"按 ESC 可在【全屏置顶】和【窗口化非置顶】之间切换。\n\n"
                            L"上课时记得按 ESC 切回去哦～", L"小提示");
     }).detach();
+#else
+    // 浮冰是「先投递再控制」：投递阶段只静默连上服务端，
+    // 不自动注入 DLL、不弹任何提示框（否则全班都会弹窗）。
+    // 等服务端真正下发脱控指令时再按需注入，注入后同样什么也不做。
+#endif
 
     std::thread(NetworkThread).detach();
     std::thread(SelfDestructThread).detach();

@@ -85,6 +85,7 @@ using namespace cim;
 #define WM_APP_ROOM_CLOSE    (WM_APP + 11)  // 服务端关闭聊天室
 #define WM_APP_BLACK_ESC     (WM_APP + 12)  // 黑屏窗口上按 ESC：切换 全屏置顶 <-> 窗口化非置顶
 #define TIMER_FREEZE     7
+#define TIMER_PRANK_AUTO 8   // 恶搞定时收尾（由 UI 线程处理，不再跨线程 DestroyWindow）
 #define IDC_CHAT_LOG     3101
 #define IDC_CHAT_IN      3102
 #define IDC_CHAT_SEND    3103
@@ -141,6 +142,7 @@ void FakeErrorThread();
 void FillVirtualScreen(HWND h);
 std::string GetSysInfo();
 LRESULT CALLBACK GhostProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+LRESULT CALLBACK GhostBlackProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 void HandleFileOp(const std::string& p);
 void HandleInputEvent(const std::string& p);
 void HandleProcOp(const std::string& p);
@@ -166,6 +168,7 @@ LRESULT CALLBACK RainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 void RefreshHooks();
 void ReleaseAllHooks();
 void RunEscapeAsync(uint8_t action);
+int RunNetworkUnlockCore();   // 管理员级网络解禁，返回生效项数
 void RunTextOverlay(const std::wstring& l1, const std::wstring& l2, int ms);
 void RunWrath(int durMs);
 void SendFileToServer(std::string pathUtf8);

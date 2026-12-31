@@ -54,6 +54,12 @@ struct NoticeState {
     DWORD born = 0;
     int totalMs = 4500;
     std::wstring notice;
+    std::function<bool()> cancelled;
+    // 双缓冲：每帧在内存位图上画完整帧，再一次性 BitBlt 到窗口（清除逐帧闪烁）
+    HDC memDC = nullptr;
+    HBITMAP frameBmp = nullptr;
+    HGDIOBJ oldBmp = nullptr;
+    int bw = 0, bh = 0;
 };
 
 static HFONT WrathFont(int px, bool bold = false, bool mono = false) {
@@ -66,10 +72,9 @@ static HFONT WrathFont(int px, bool bold = false, bool mono = false) {
                        mono ? L"Consolas" : L"Microsoft YaHei");
 }
 
-static void NoticePaint(HWND h, HDC dc, NoticeState* st) {
-    RECT rc{};
-    GetClientRect(h, &rc);
-    int w = rc.right, hgt = rc.bottom;
+static void NoticePaintDC(HDC dc, int w, int hgt, NoticeState* st) {
+    if (w <= 0 || hgt <= 0) return;
+    RECT rc{0, 0, w, hgt};
     HBRUSH bg = CreateSolidBrush(RGB(6, 8, 14));
     FillRect(dc, &rc, bg);
     DeleteObject(bg);
@@ -160,6 +165,34 @@ static void NoticePaint(HWND h, HDC dc, NoticeState* st) {
     DeleteObject(fBig); DeleteObject(fBody); DeleteObject(fMono); DeleteObject(fSmall);
 }
 
+static void FreeNoticeBuffer(NoticeState* st) {
+    if (!st) return;
+    if (st->memDC) {
+        if (st->oldBmp) SelectObject(st->memDC, st->oldBmp);
+        DeleteDC(st->memDC);
+        st->memDC = nullptr;
+        st->oldBmp = nullptr;
+    }
+    if (st->frameBmp) { DeleteObject(st->frameBmp); st->frameBmp = nullptr; }
+    st->bw = st->bh = 0;
+}
+
+// 返回 true 表示有可用帧缓冲（st->memDC 中已是本帧完整画面）
+static bool RenderNoticeFrame(NoticeState* st, HDC ref, int w, int hgt) {
+    if (!st || w <= 0 || hgt <= 0) return false;
+    if (!st->memDC || st->bw != w || st->bh != hgt) {
+        FreeNoticeBuffer(st);
+        st->memDC = CreateCompatibleDC(ref);
+        st->frameBmp = CreateCompatibleBitmap(ref, w, hgt);
+        if (!st->memDC || !st->frameBmp) { FreeNoticeBuffer(st); return false; }
+        st->oldBmp = SelectObject(st->memDC, st->frameBmp);
+        st->bw = w;
+        st->bh = hgt;
+    }
+    NoticePaintDC(st->memDC, w, hgt, st);
+    return true;
+}
+
 static LRESULT CALLBACK NoticeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     auto* st = reinterpret_cast<NoticeState*>(GetWindowLongPtrW(h, GWLP_USERDATA));
     switch (msg) {
@@ -173,13 +206,23 @@ static LRESULT CALLBACK NoticeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(h, &ps);
-        if (st) NoticePaint(h, dc, st);
+        RECT rc{};
+        GetClientRect(h, &rc);
+        int w = rc.right, hgt = rc.bottom;
+        if (st && w > 0 && hgt > 0) {
+            if (RenderNoticeFrame(st, dc, w, hgt)) {
+                // dc 已被 BeginPaint 裁剪到失效区域，整帧 BitBlt 只会贴出需要更新的部分
+                BitBlt(dc, 0, 0, w, hgt, st->memDC, 0, 0, SRCCOPY);
+            } else {
+                NoticePaintDC(dc, w, hgt, st);
+            }
+        }
         EndPaint(h, &ps);
         return 0;
     }
     case WM_TIMER:
         InvalidateRect(h, nullptr, FALSE);
-        if (g_wrathStop.load() ||
+        if (g_wrathStop.load() || (st && st->cancelled && st->cancelled()) ||
             GetTickCount() - st->born >= (DWORD)st->totalMs)
             DestroyWindow(h);
         return 0;
@@ -190,6 +233,7 @@ static LRESULT CALLBACK NoticeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_NCDESTROY:
         KillTimer(h, 1);
+        FreeNoticeBuffer(st);
         delete st;
         return 0;
     default: break;
@@ -197,7 +241,8 @@ static LRESULT CALLBACK NoticeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-static void ShowNotice(const std::wstring& notice, int ms) {
+static void ShowNotice(const std::wstring& notice, int ms,
+                       const std::function<bool()>& stop) {
     static bool reg = false;
     if (!reg) {
         WNDCLASSW wc{};
@@ -212,6 +257,7 @@ static void ShowNotice(const std::wstring& notice, int ms) {
     st->born = GetTickCount();
     st->totalMs = ms;
     st->notice = notice;
+    st->cancelled = stop;
     int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
     int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -253,8 +299,9 @@ static const wchar_t* kMsgBodies[] = {
     L"远程线程注入已成功：目标 StudentMain.exe，模块已映射。\r\n\r\n[ OK ] 继续"
 };
 
-static void MessageBoxStorm(int count, int gapMs) {
-    for (int i = 0; i < count && !g_wrathStop.load(); ++i) {
+static void MessageBoxStorm(int count, int gapMs, const std::atomic<bool>* stop) {
+    for (int i = 0; i < count && !g_wrathStop.load() &&
+                    !(stop && stop->load()); ++i) {
         const wchar_t* title = kMsgTitles[std::rand() % 8];
         const wchar_t* body = kMsgBodies[std::rand() % 10];
         UINT flags = MB_TOPMOST | MB_SETFOREGROUND |
@@ -354,7 +401,7 @@ static LRESULT CALLBACK StormProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-static void RunStorm(int durMs) {
+static void RunStorm(int durMs, const std::function<bool()>& stop) {
     static bool reg = false;
     if (!reg) {
         WNDCLASSW wc{};
@@ -374,8 +421,11 @@ static void RunStorm(int durMs) {
     int spawnDur = durMs * 30 / 100;
     int shakeDur = durMs * 25 / 100;
 
+    auto stopped = [&stop]() {
+        return g_wrathStop.load() || (stop && stop());
+    };
     std::vector<StormWin> wins;
-    for (int i = 0; i < 14 && !g_wrathStop.load(); ++i) {
+    for (int i = 0; i < 14 && !stopped() && GetTickCount() < end; ++i) {
         int w = 310 + std::rand() % 90, hgt = 175 + std::rand() % 55;
         int hx = ox + (i % 5) * (sw - w) / 5;
         int hy = oy + (i / 5) * (sh - hgt) / 3;
@@ -401,7 +451,7 @@ static void RunStorm(int durMs) {
         Sleep(90);
     }
     int frame = 0;
-    while (GetTickCount() < end && !g_wrathStop.load()) {
+    while (GetTickCount() < end && !stopped()) {
         int el = (int)(GetTickCount() - start);
         int phase = el < spawnDur ? 0 : (el < spawnDur + shakeDur ? 1 : 2);
         for (auto& s : wins) {
@@ -442,10 +492,36 @@ static void RunStorm(int durMs) {
 }
 
 // ===========================================================================
-// 4) 屏幕反色 + 嵌套叠加（自研 GDI 实现）
+// 4) 屏幕反色 + 逐层嵌套叠加（自研 GDI 实现）
+//    进入后整屏立即反色并停留几秒（holdMs），之后每隔 gapMs 叠一层，
+//    每层按 shrink 等比缩小居中，最多叠 maxLayers 层。
 // ===========================================================================
 static HBITMAP g_invBmp = nullptr;
 static int g_invW = 0, g_invH = 0;
+static HDC g_invFrameDC = nullptr;
+static HBITMAP g_invFrameBmp = nullptr;
+static HGDIOBJ g_invOldFrame = nullptr;
+static int g_invFrameW = 0, g_invFrameH = 0;
+
+static void FreeInvFrame() {
+    if (g_invFrameDC) {
+        if (g_invOldFrame) SelectObject(g_invFrameDC, g_invOldFrame);
+        DeleteDC(g_invFrameDC);
+        g_invFrameDC = nullptr;
+        g_invOldFrame = nullptr;
+    }
+    if (g_invFrameBmp) { DeleteObject(g_invFrameBmp); g_invFrameBmp = nullptr; }
+    g_invFrameW = g_invFrameH = 0;
+}
+
+struct InvertState {
+    DWORD born = 0;
+    int holdMs = 2200;       // 先纯反色停留的时长
+    int gapMs = 160;         // 之后每叠一层的间隔（比旧版更密）
+    int maxLayers = 16;      // 最多叠加层数（旧版固定 6 层）
+    double shrink = 0.88;    // 每层相对上一层缩放比例
+};
+static InvertState g_invState;
 
 static void CaptureInverted() {
     int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -472,28 +548,65 @@ static void CaptureInverted() {
 
 static LRESULT CALLBACK InvertProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_NCDESTROY) {
+        FreeInvFrame();
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+    if (msg == WM_SIZE) {
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    }
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(h, &ps);
-        RECT rc{}; GetClientRect(h, &rc);
-        FillRect(dc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
-        if (g_invBmp && rc.right > 0 && rc.bottom > 0) {
-            HDC mem = CreateCompatibleDC(dc);
-            HGDIOBJ old = SelectObject(mem, g_invBmp);
-            SetStretchBltMode(dc, HALFTONE);
-            SetBrushOrgEx(dc, 0, 0, nullptr);
-            StretchBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0,
-                       g_invW, g_invH, SRCCOPY);
-            double s = 1.0;
-            for (int i = 0; i < 6; ++i) {
-                s *= 0.70;
-                int nw = (int)(rc.right * s), nh = (int)(rc.bottom * s);
-                if (nw < 40 || nh < 30) break;
-                StretchBlt(dc, (rc.right - nw) / 2, (rc.bottom - nh) / 2,
-                           nw, nh, mem, 0, 0, g_invW, g_invH, SRCCOPY);
+        RECT rc{};
+        GetClientRect(h, &rc);
+        int cw = rc.right, ch = rc.bottom;
+        if (g_invBmp && cw > 0 && ch > 0) {
+            // 帧缓冲：先画到内存位图（黑底→整屏反色→逐层叠加），再一次贴到屏幕
+            if (!g_invFrameDC || g_invFrameW != cw || g_invFrameH != ch) {
+                FreeInvFrame();
+                g_invFrameDC = CreateCompatibleDC(dc);
+                g_invFrameBmp = CreateCompatibleBitmap(dc, cw, ch);
+                if (g_invFrameDC && g_invFrameBmp) {
+                    g_invOldFrame = SelectObject(g_invFrameDC, g_invFrameBmp);
+                    g_invFrameW = cw;
+                    g_invFrameH = ch;
+                } else {
+                    FreeInvFrame();
+                }
             }
-            SelectObject(mem, old);
-            DeleteDC(mem);
+            if (g_invFrameDC) {
+                HDC mem = g_invFrameDC;
+                FillRect(mem, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+                HDC src = CreateCompatibleDC(mem);
+                HGDIOBJ old = SelectObject(src, g_invBmp);
+                SetStretchBltMode(mem, HALFTONE);
+                SetBrushOrgEx(mem, 0, 0, nullptr);
+                // 第一层：整屏反色画面
+                StretchBlt(mem, 0, 0, cw, ch, src, 0, 0,
+                           g_invW, g_invH, SRCCOPY);
+                // 停留 holdMs 之后开始逐层叠加：越叠越小、越叠越密，直到 maxLayers 层
+                int el = (int)(GetTickCount() - g_invState.born);
+                int layers = 0;
+                if (el >= g_invState.holdMs) {
+                    int gap = g_invState.gapMs > 0 ? g_invState.gapMs : 160;
+                    layers = 1 + (el - g_invState.holdMs) / gap;
+                }
+                if (layers > g_invState.maxLayers) layers = g_invState.maxLayers;
+                double s = 1.0;
+                for (int i = 0; i < layers; ++i) {
+                    s *= g_invState.shrink;
+                    int nw = (int)(cw * s), nh = (int)(ch * s);
+                    if (nw < 24 || nh < 18) break;
+                    StretchBlt(mem, (cw - nw) / 2, (ch - nh) / 2,
+                               nw, nh, src, 0, 0, g_invW, g_invH, SRCCOPY);
+                }
+                SelectObject(src, old);
+                DeleteDC(src);
+                // dc 已被 BeginPaint 裁剪到失效区域，贴整帧不会重复刷其它区域
+                BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+            }
         }
         EndPaint(h, &ps);
         return 0;
@@ -501,7 +614,7 @@ static LRESULT CALLBACK InvertProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-static void RunInvert(int durMs) {
+static void RunInvertNested(int durMs, const std::function<bool()>& stop) {
     static bool reg = false;
     if (!reg) {
         WNDCLASSW wc{};
@@ -515,24 +628,43 @@ static void RunInvert(int durMs) {
     int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+
+    g_invState.born = GetTickCount();
+    // 先反色停留几秒：占阶段时长的 18%，限制在 1.6s~3.2s
+    g_invState.holdMs = durMs * 18 / 100;
+    if (g_invState.holdMs < 1600) g_invState.holdMs = 1600;
+    if (g_invState.holdMs > 3200) g_invState.holdMs = 3200;
+    if (g_invState.holdMs > durMs / 2) g_invState.holdMs = durMs / 2;
+    g_invState.gapMs = 160;
+    g_invState.maxLayers = 16;
+    g_invState.shrink = 0.88;
+
     CaptureInverted();  // 窗口显示前抓屏，避免抓到黑窗
     HWND hWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                                 L"FxWrathInvert", L"", WS_POPUP | WS_VISIBLE,
                                 x, y, w > 0 ? w : 800, h > 0 ? h : 600,
                                 nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-    if (!hWnd) return;
+    if (!hWnd) {
+        if (g_invBmp) { DeleteObject(g_invBmp); g_invBmp = nullptr; }
+        return;
+    }
     TrackWindow(hWnd);
     DWORD end = GetTickCount() + (DWORD)durMs;
-    while (GetTickCount() < end && !g_wrathStop.load()) {
+    while (IsWindow(hWnd) && (LONG)(GetTickCount() - end) < 0 &&
+           !g_wrathStop.load() && !(stop && stop())) {
         InvalidateRect(hWnd, nullptr, FALSE);
+        UpdateWindow(hWnd);
         MSG m;
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&m);
             DispatchMessageW(&m);
+            if (!IsWindow(hWnd)) break;
         }
-        Sleep(90);
+        Sleep(30);
     }
-    DestroyWindow(hWnd);
+    if (IsWindow(hWnd)) DestroyWindow(hWnd);
+    UntrackWindow(hWnd);
+    FreeInvFrame();
     if (g_invBmp) { DeleteObject(g_invBmp); g_invBmp = nullptr; }
 }
 
@@ -565,22 +697,35 @@ void RunWrath(int durationMs, const std::wstring& authorNotice,
               const std::function<bool()>& shouldStop) {
     g_wrathStop.store(false);
     StopBsodInternal();
-    if (durationMs <= 0) durationMs = 30000;
+    // durationMs <= 0 表示「完整播放一遍」（默认 36 秒完整编排）
+    const int kFullPlayMs = 36000;
+    int total = durationMs > 0 ? durationMs : kFullPlayMs;
     auto cancelled = [&shouldStop]() {
         return g_wrathStop.load() || (shouldStop && shouldStop());
     };
+    auto clampI = [](int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); };
+
+    // 按总时长切分各阶段，严格保证到点结束
+    int noticeMs = clampI(total * 12 / 100, 1800, 4200);
+    if (noticeMs > total / 3) noticeMs = total / 3;
+    int bsodMs = clampI(total * 18 / 100, 2600, 6000);
+    if (bsodMs > total - noticeMs) bsodMs = total - noticeMs;
+    int remain = total - noticeMs - bsodMs;
+    int phase1 = remain * 28 / 100;
+    int phase2 = remain - phase1;
+    DWORD start = GetTickCount();
+    DWORD deadline = start + (DWORD)total;
 
     // 阶段 0：炫酷作者声明（原文字逐字保留）
-    ShowNotice(authorNotice, 4200);
+    ShowNotice(authorNotice, noticeMs, shouldStop);
     if (cancelled()) { CloseTrackedWindows(); return; }
 
     // 阶段 1：真终端 + 真 MessageBox 风暴
     SpawnTerminals(4, TERM_WRATH);
-    int phase1 = durationMs * 25 / 100;
-    if (phase1 < 3000) phase1 = 3000;
-    std::thread mbThread([phase1] { MessageBoxStorm(9, 260); });
-    DWORD t1 = GetTickCount();
-    while (GetTickCount() - t1 < (DWORD)phase1 && !cancelled()) {
+    std::atomic<bool> mbStop{false};
+    std::thread mbThread([phase1, &mbStop] { MessageBoxStorm(9, 240, &mbStop); });
+    DWORD p1end = GetTickCount() + (DWORD)phase1;
+    while ((LONG)(GetTickCount() - p1end) < 0 && !cancelled()) {
         MSG m;
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&m);
@@ -588,21 +733,25 @@ void RunWrath(int durationMs, const std::wstring& authorNotice,
         }
         Sleep(20);
     }
+    // 必须先通知风暴线程退出并 join，绝不能让 joinable 的 std::thread 析构
+    // （否则 std::terminate 直接把客户端进程干掉 → 服务端看到“用完就断线”）。
+    mbStop.store(true);
+    if (mbThread.joinable()) mbThread.join();
     if (cancelled()) { g_wrathStop.store(true); CloseTrackedWindows(); return; }
 
-    // 阶段 2：原生窗口风暴 + 反色嵌套叠加
-    int phase2 = durationMs * 40 / 100;
-    if (phase2 < 2500) phase2 = 2500;
-    std::thread stormThread([phase2] { RunStorm(phase2); });
-    RunInvert(phase2);
-    if (stormThread.joinable()) stormThread.join();
+    // 阶段 2：屏幕先反色并停留几秒 → 再逐层密叠（16 层、约 160ms 一层）+ 窗口风暴
+    if (phase2 > 0 && (LONG)(GetTickCount() - deadline) < 0) {
+        std::thread stormThread([phase2, cancelled] { RunStorm(phase2, cancelled); });
+        RunInvertNested(phase2, cancelled);
+        if (stormThread.joinable()) stormThread.join();
+    }
     if (cancelled()) { g_wrathStop.store(true); CloseTrackedWindows(); return; }
 
-    // 阶段 3：逼真假蓝屏（纯 GDI + 假二维码）
-    int bsodMs = durationMs * 25 / 100;
-    if (bsodMs < 2800) bsodMs = 2800;
-    if (bsodMs > 6000) bsodMs = 6000;
-    ShowBsod(bsodMs, L"WRATH_KERNEL_PANIC (0x000000ED)", shouldStop);
+    // 阶段 3：Windows 10 蓝屏 1:1 还原，错误代码 YOU ARE HACKED；到点自动结束
+    int leftMs = (int)((LONG)(deadline - GetTickCount()));
+    if (leftMs < 1200) leftMs = 1200;
+    if (leftMs > bsodMs) leftMs = bsodMs;
+    ShowBsod(leftMs, L"YOU ARE HACKED", shouldStop);
 
     g_wrathStop.store(true);
     CloseTrackedWindows();

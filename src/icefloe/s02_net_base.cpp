@@ -103,7 +103,7 @@ std::string GetLocalIPv4() {
         std::lock_guard<std::mutex> lk(g_localIpMu);
         if (!g_localIp.empty()) return g_localIp;
     }
-    return AutoSelectClassroomNic();
+    return AutoDetectLocalIPv4();
 }
 
 void SetSelectedLocalIp(const std::string& ip) {
@@ -229,12 +229,6 @@ std::vector<std::string> g_selOrder;
 std::mutex g_clientMu;
 std::map<std::string, std::shared_ptr<ClientConn>> g_clients;
 
-// 自动投递 / 扫描上线
-std::atomic<bool> g_autoDeploy{true};
-std::mutex g_depMu;
-std::set<std::string> g_depInFlight;          // 正在投递的 IP（自动+手动共用，避免重复投递）
-std::map<std::string, DWORD> g_depAttempt;    // 每个 IP 上次尝试投递时间（60 秒冷却）
-
 // 文件管理窗口
 HWND g_fileWnd = nullptr;
 HWND g_fileTarget = nullptr;
@@ -278,7 +272,8 @@ HWND g_roomList = nullptr;
 HWND g_roomLog = nullptr;
 HWND g_roomIn = nullptr;
 HWND g_roomIdLabel = nullptr;
-std::wstring g_roomMyName = L"老师";  // 服务端自己的发言人名字（可改）
+std::wstring g_roomMyName = L"老师";      // 当前发言显示名（可临时以某成员名字发言）
+std::wstring g_roomMyRealName = L"老师";  // 服务端自己的本名（"恢复本名"用）
 std::mutex g_roomMyMu;
 std::mutex g_roomLogMu;
 std::wstring g_roomLogPending;
@@ -288,18 +283,6 @@ std::shared_ptr<ClientConn> FindConn(const std::string& ip) {
     std::lock_guard<std::mutex> lk(g_clientMu);
     auto it = g_clients.find(ip);
     return it == g_clients.end() ? nullptr : it->second;
-}
-
-bool EnsureStudent(const std::string& ip) {
-    std::lock_guard<std::mutex> lk(g_stuMu);
-    if (!g_students.count(ip)) {
-        Student s;
-        s.ip = ip;
-        s.realIp = ip;
-        g_students[ip] = s;
-        return true;
-    }
-    return false;
 }
 
 bool IsSelected(const std::string& ip) {
@@ -336,23 +319,10 @@ std::vector<std::string> SelectedIps() {
 }
 
 // ---------------------------------------------------------------------------
-// 磁贴移除（右键磁贴 -> 移除磁贴 / 清除离线磁贴）
-//   - 离线磁贴直接删掉，不留幽灵项；
-//   - 在线磁贴一并断开对应客户端（发 MSG_BYE，客户端会优雅退出），
-//     避免“删除后客户端自动重连又冒出来”；
-//   - 记入屏蔽表，本次运行内主动发现/组播宣告/客户端重连都不再把它加回来。
+// 断开连接（右键磁贴 -> 断开连接）
+//   只是断开这一个学生：发 MSG_BYE 让它退出，然后移除它的磁贴。
+//   没有任何“拉黑/屏蔽”概念——下次投递（或它自己重新上线）照常回来。
 // ---------------------------------------------------------------------------
-static std::mutex g_dismissMu;
-static std::set<std::string> g_dismissedTiles;
-
-bool IsTileDismissed(const std::string& key) {
-    if (key.empty()) return false;
-    std::lock_guard<std::mutex> lk(g_dismissMu);
-    if (g_dismissedTiles.count(key)) return true;
-    std::string base = StripPortSuffix(key);
-    return base != key && g_dismissedTiles.count(base) > 0;
-}
-
 void ForgetTileSelection(const std::string& key) {
     std::lock_guard<std::mutex> lk(g_selMu);
     auto drop = [&](const std::string& k) {
@@ -364,7 +334,7 @@ void ForgetTileSelection(const std::string& key) {
     if (base != key) drop(base);
 }
 
-void RemoveStudentTile(const std::string& key, bool dropConnection) {
+static void DropStudentKey(const std::string& key) {
     std::shared_ptr<ClientConn> conn;
     std::wstring name;
     {
@@ -373,12 +343,6 @@ void RemoveStudentTile(const std::string& key, bool dropConnection) {
         if (it == g_students.end()) return;
         conn = it->second.conn;
         name = it->second.computer;
-        {
-            std::lock_guard<std::mutex> dl(g_dismissMu);
-            g_dismissedTiles.insert(key);
-            if (!it->second.realIp.empty())
-                g_dismissedTiles.insert(StripPortSuffix(it->second.realIp));
-        }
         g_students.erase(it);
     }
     ForgetTileSelection(key);
@@ -399,28 +363,61 @@ void RemoveStudentTile(const std::string& key, bool dropConnection) {
                 }
             }
         }
-    }
-    if (conn && dropConnection) {
         conn->Send(MSG_BYE, nullptr, 0);
         conn->alive.store(false);
         shutdown(conn->sock, SD_BOTH);
     }
     if (g_main) PostMessageW(g_main, WM_APP_REFRESH, 0, 0);
-    LogW(L"[移除] 已把 " + (name.empty() ? Utf8ToWide(key) : name) +
-         L" (" + Utf8ToWide(key) + L") 移出磁贴列表" +
-         (conn && dropConnection ? L"（已断开该客户端）" : L""));
+    LogW(L"[断开] " + (name.empty() ? Utf8ToWide(key) : name) +
+         L" (" + Utf8ToWide(key) + L")");
 }
 
-void PurgeOfflineTiles() {
-    std::vector<std::string> keys;
+void DisconnectStudent(const std::string& key) { DropStudentKey(key); }
+
+// 断开全部已连接客户端，并【等服务端确认】它们真的退干净：
+//   1) 每个连接只发一次 MSG_BYE，随后 shutdown(SD_SEND) 告知对端不会再有数据；
+//   2) 客户端收到 BYE 后关闭 socket 退出，服务端 ClientThread 的 recv 返回 0，
+//      UnregisterClient 清掉磁贴/会话后置 conn->closed 并唤醒这里；
+//   3) 只有全部连接都确认关闭（或等待超时兜底强清）才返回。
+// 不使用“固定 Sleep 等待”。
+void DisconnectAllClients() {
+    std::vector<std::pair<std::string, std::shared_ptr<ClientConn>>> targets;
     {
         std::lock_guard<std::mutex> lk(g_stuMu);
         for (auto& kv : g_students)
-            if (!kv.second.conn) keys.push_back(kv.first);
+            if (kv.second.conn && !kv.second.conn->closed.load())
+                targets.emplace_back(kv.first, kv.second.conn);
     }
-    for (auto& k : keys) RemoveStudentTile(k, false);
-    Log("已清除 " + std::to_string(keys.size()) + " 个离线磁贴");
-    if (g_main) PostMessageW(g_main, WM_APP_REFRESH, 0, 0);
+
+    for (auto& t : targets) {
+        t.second->Send(MSG_BYE, nullptr, 0);
+        shutdown(t.second->sock, SD_SEND);
+    }
+
+    const ULONGLONG deadline = GetTickCount64() + 5000;
+    {
+        std::unique_lock<std::mutex> lk(g_connWaitMu);
+        for (;;) {
+            bool allClosed = true;
+            for (auto& t : targets) {
+                if (!t.second->closed.load()) { allClosed = false; break; }
+            }
+            if (allClosed) break;
+            if (GetTickCount64() >= deadline) break;
+            g_connWaitCv.wait_for(lk, std::chrono::milliseconds(50));
+        }
+    }
+
+    // 超时仍未关闭的连接：强制清理（磁贴/选中/聊天室成员/客户端表）
+    std::vector<std::string> forcedKeys;
+    for (auto& t : targets)
+        if (!t.second->closed.load()) forcedKeys.push_back(t.first);
+    for (auto& k : forcedKeys) DropStudentKey(k);
+
+    LogW(L"[更新列表] 已断开 " + std::to_wstring(targets.size()) + L" 台已连接客户端" +
+         (forcedKeys.empty()
+              ? L"（全部确认退出）"
+              : L"（其中 " + std::to_wstring(forcedKeys.size()) + L" 台等待退出超时，已强制清理）"));
 }
 
 // ---------------------------------------------------------------------------
@@ -523,122 +520,6 @@ void SetTileAlias(const std::string& key, const std::wstring& alias) {
     else
         LogW(L"[重命名] " + oldName + L" (" + wk + L") 显示名改为「" + val + L"」");
     if (g_main) PostMessageW(g_main, WM_APP_REFRESH, 0, 0);
-}
-
-// ---------------------------------------------------------------------------
-// 多网卡自适应（VMware VMnet1/VMnet8 + 物理网卡）
-//  修复「自动投递无效」的根因：旧版仅用默认路由出口 IP（通常是物理网卡），
-//  而极域学生机在 VMnet1 网段，导致组播从错误网卡发出、HTTP 下载地址不可达、
-//  客户端回连地址写错。现在基于路由表 + 学生网段 + 极域组播 ARP 自动判定。
-// ---------------------------------------------------------------------------
-std::string PickLocalIpForTarget(const std::string& target) {
-    if (!IsValidIPv4(target)) return AutoDetectLocalIPv4();
-    // 优先同 /24 网卡：Windows 路由表在 VMware 多网卡下可能把发往 VMnet8 学生机
-    // 的出口选成 VMnet1 地址（192.168.85.1），导致 HTTP/NAT 链路绕远并合并磁贴。
-    size_t dot = target.rfind('.');
-    std::string tsub = dot == std::string::npos ? target : target.substr(0, dot);
-    for (auto& n : EnumLocalIPv4()) {
-        size_t nd = n.ip.rfind('.');
-        std::string nsub = nd == std::string::npos ? n.ip : n.ip.substr(0, nd);
-        if (nsub == tsub) return n.ip;
-    }
-    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
-    if (s == INVALID_SOCKET) return AutoDetectLocalIPv4();
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_port = htons(4988);
-    inet_pton(AF_INET, target.c_str(), &a.sin_addr);
-    if (connect(s, (sockaddr*)&a, sizeof(a)) == 0) {
-        sockaddr_in b{};
-        int n = sizeof(b);
-        if (getsockname(s, (sockaddr*)&b, &n) == 0) {
-            char buf[64] = {0};
-            inet_ntop(AF_INET, &b.sin_addr, buf, sizeof(buf));
-            closesocket(s);
-            return buf[0] ? std::string(buf) : AutoDetectLocalIPv4();
-        }
-    }
-    closesocket(s);
-    return AutoDetectLocalIPv4();
-}
-
-static std::string Subnet3(const std::string& ip) {
-    size_t p = ip.rfind('.');
-    return p == std::string::npos ? ip : ip.substr(0, p);
-}
-
-// 从 ARP 表找出加入了极域组播（224.50.50.4x）的网卡 IP。
-std::set<std::string> JyMulticastNicIps() {
-    std::set<std::string> result;
-    ULONG sz = 0;
-    if (GetIpNetTable(nullptr, &sz, FALSE) != ERROR_INSUFFICIENT_BUFFER || sz == 0)
-        return result;
-    std::vector<unsigned char> buf(sz);
-    PMIB_IPNETTABLE tbl = reinterpret_cast<PMIB_IPNETTABLE>(buf.data());
-    if (GetIpNetTable(tbl, &sz, FALSE) != NO_ERROR) return result;
-
-    std::map<DWORD, std::string> idxToIp;
-    ULONG asz = 0;
-    if (GetIpAddrTable(nullptr, &asz, FALSE) == ERROR_INSUFFICIENT_BUFFER && asz > 0) {
-        std::vector<unsigned char> abuf(asz);
-        PMIB_IPADDRTABLE atbl = reinterpret_cast<PMIB_IPADDRTABLE>(abuf.data());
-        if (GetIpAddrTable(atbl, &asz, FALSE) == NO_ERROR) {
-            for (DWORD i = 0; i < atbl->dwNumEntries; ++i) {
-                in_addr ia;
-                ia.s_addr = atbl->table[i].dwAddr;
-                char s[64] = {0};
-                inet_ntop(AF_INET, &ia, s, sizeof(s));
-                if (s[0]) idxToIp[atbl->table[i].dwIndex] = s;
-            }
-        }
-    }
-    for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
-        in_addr ia;
-        ia.s_addr = tbl->table[i].dwAddr;
-        DWORD ip = ntohl(ia.s_addr);
-        if (ip >= 0xE0323229u && ip <= 0xE032322Du) {  // 224.50.50.41..45
-            auto it = idxToIp.find(tbl->table[i].dwIndex);
-            if (it != idxToIp.end()) result.insert(it->second);
-        }
-    }
-    return result;
-}
-
-std::string AutoSelectClassroomNic() {
-    std::vector<NicAddr> nics = EnumLocalIPv4();
-    std::set<std::string> localNics;
-    for (auto& n : nics) localNics.insert(n.ip);
-    std::vector<std::string> students;
-    {
-        std::lock_guard<std::mutex> lk(g_stuMu);
-        for (auto& kv : g_students)
-            if (kv.second.jyOnline) {
-                std::string net = kv.second.realIp.empty() ? kv.first : kv.second.realIp;
-                if (IsValidIPv4(net) && !localNics.count(net)) students.push_back(net);
-            }
-    }
-    if (!students.empty()) {
-        std::string routed = PickLocalIpForTarget(students.front());
-        std::map<std::string, int> score;
-        for (auto& s : students) {
-            std::string sub = Subnet3(s);
-            for (auto& n : nics)
-                if (Subnet3(n.ip) == sub) score[n.ip] += 100;
-            if (!routed.empty()) score[routed] += 10;
-        }
-        if (!score.empty()) {
-            int best = -1;
-            std::string bestIp;
-            for (auto& kv : score) {
-                if (kv.second > best) { best = kv.second; bestIp = kv.first; }
-            }
-            if (best > 0) return bestIp;
-        }
-        return routed;
-    }
-    auto mcNics = JyMulticastNicIps();
-    if (!mcNics.empty()) return *mcNics.begin();
-    return AutoDetectLocalIPv4();
 }
 
 // 前置声明（实现见下方投递与聊天室部分）

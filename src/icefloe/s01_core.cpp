@@ -219,8 +219,10 @@ int Dp(int v) { return MulDiv(v, g_dpi, 96); }
 #define IDM_FO_OPENLOCAL 4111
 
 // 成员右键菜单
-#define IDM_RM_MUTE      4301
-#define IDM_RM_UNMUTE    4302
+#define IDM_RM_MUTE        4301
+#define IDM_RM_UNMUTE      4302
+#define IDM_RM_SPEAK_AS    4303
+#define IDM_RM_RESTORE_NAME 4304
 
 #define IDM_TRAY_SHOW    4201
 #define IDM_TRAY_QUIT    4202

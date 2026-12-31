@@ -71,7 +71,10 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
+#include <utility>
 #include <set>
 #include <string>
 #include <thread>
@@ -101,6 +104,7 @@ using namespace cim;
 #define WM_APP_ROOM      (WM_APP + 10)
 #define WM_APP_DEP_REFRESH (WM_APP + 0x31)   // 设置里切换网卡后刷新投递窗口上的本机 IP
 #define IDC_BTN_DEPLOY   2005
+#define IDC_BTN_REFRESH  2017
 #define IDC_BTN_ROOM     2012
 #define IDC_BTN_PRANK    2013
 #define IDC_BTN_ESC      2014
@@ -162,12 +166,13 @@ using namespace cim;
 #define IDM_FO_MKDIR     4109
 #define IDM_FO_REFRESH   4110
 #define IDM_FO_OPENLOCAL 4111
-#define IDM_RM_MUTE      4301
-#define IDM_RM_UNMUTE    4302
+#define IDM_RM_MUTE        4301
+#define IDM_RM_UNMUTE      4302
+#define IDM_RM_SPEAK_AS    4303
+#define IDM_RM_RESTORE_NAME 4304
 #define IDM_TRAY_SHOW    4201
 #define IDM_TRAY_QUIT    4202
-#define IDM_TILE_REMOVE       4210
-#define IDM_TILE_PURGE_OFFLINE 4211
+#define IDM_TILE_DISCONNECT   4210
 #define IDM_TILE_RENAME        4212
 #define IDC_PROMPT_EDIT 101
 #define IDC_DEP_STUDENTNO 4410
@@ -196,6 +201,7 @@ struct ClientConn {
     std::wstring host;
     std::mutex sendMu;
     std::atomic<bool> alive{true};
+    std::atomic<bool> closed{false};   // 连接线程已结束（socket 已关闭，对端退出已确认）
     // 下载状态（文件管理）
     std::mutex dlMu;
     std::string dlName;
@@ -256,19 +262,17 @@ struct TileHit { RECT rc; std::string ip; };
 void AcceptThread();
 void AppendRoomLine(const std::wstring& line);
 void ApplyNetworkInterfaceChange();
-std::string AutoSelectClassroomNic();
 void BroadcastRoom(uint8_t flag, const std::wstring& name,
                           const std::wstring& text, const std::string& excludeIp);
 std::string BuildOpenUrl(const std::wstring& url);
 std::string BuildRun(const std::wstring& path, const std::wstring& args);
-void DeployBatch(std::vector<std::string> ips, bool autoMode);
-void DiscoveryThread();
+void DeployBatch(std::vector<std::string> ips);
+void RefreshStudentList();
 LRESULT CALLBACK DeployProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 int Dp(int v);
 void DrawButton(const DRAWITEMSTRUCT* d);
 void DrawRounded(HDC dc, RECT rc, int r, COLORREF fill, COLORREF border, int bw);
 void EnsureHttpServer();
-bool EnsureStudent(const std::string& ip);
 std::vector<NicAddr> EnumLocalIPv4();
 LRESULT CALLBACK EscapeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 void FileNavigate(const std::string& path);
@@ -283,10 +287,9 @@ void HandleRoomIncoming(std::shared_ptr<ClientConn> conn, const std::string& pay
 std::string IpLastOctet(const std::string& ip);
 std::string ParseLocalIpFromSysInfo(const std::string& sysinfo);
 bool IsOwnLocalIp(const std::string& ip);
-bool IsTileDismissed(const std::string& key);
 void ForgetTileSelection(const std::string& key);
-void PurgeOfflineTiles();
-void RemoveStudentTile(const std::string& key, bool dropConnection);
+void DisconnectStudent(const std::string& key);
+void DisconnectAllClients();
 std::wstring TileAliasOf(const std::string& key);
 void SetTileAlias(const std::string& key, const std::wstring& alias);
 void LoadTileAliases();
@@ -294,16 +297,12 @@ std::string TargetNetIp(const std::string& key);
 bool IsSelected(const std::string& ip);
 bool IsValidIPv4(const std::string& ip);
 extern const int JY_PORT;
-void JyRecvThread(SOCKET s);
 void LoadSettings();
 void Log(const std::string& s);
 LRESULT CALLBACK LogProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 void LogW(const std::wstring& s);
 LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
-std::vector<SOCKET> MakeAllMcSocks(const char* group, int port);
 SOCKET MakeComdSock();
-void MaybeAutoDeploy(const std::string& ip);
-void UpgradeLegacyClient(const std::string& realIp);
 void MulticastDeployShot();
 void OpenEscapeWindow();
 void OpenFileWindow();
@@ -312,7 +311,6 @@ void OpenProcWindow();
 void OpenRoomWindow();
 void OpenScreenFor(const std::string& ip);
 void OpenSettings();
-std::string PickLocalIpForTarget(const std::string& target);
 void PopulateFileList(const std::string& data);
 void PopulateProcList(const std::string& data);
 LRESULT CALLBACK PrankProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
@@ -338,7 +336,6 @@ BOOL CALLBACK SetFontChildProc(HWND c, LPARAM lp);
 void SetSelectedLocalIp(const std::string& ip);
 LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 std::wstring StudentNameOfIp(const std::string& ip);
-void SweepThread();
 void ToggleLogWindow();
 void ToggleSelect(const std::string& ip);
 std::wstring TrimW(const std::wstring& s);
@@ -346,20 +343,16 @@ LRESULT CALLBACK TutCardProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 LRESULT CALLBACK TutRingProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 std::wstring Utf8ToWide(const std::string& s);
 std::string WideToUtf8(const std::wstring& w);
-std::set<std::string> JyMulticastNicIps();
 extern std::atomic<bool> g_antiCapture;
-extern std::atomic<bool> g_autoDeploy;
 extern HBRUSH g_brushBg;
 extern HBRUSH g_brushCard;
 extern HBRUSH g_brushCard2;
 extern HBRUSH g_brushDark;
 extern std::mutex g_clientMu;
+extern std::mutex g_connWaitMu;
+extern std::condition_variable g_connWaitCv;
 extern std::map<std::string, std::shared_ptr<ClientConn>> g_clients;
-extern std::map<std::string, DWORD> g_depAttempt;
-extern std::set<std::string> g_depInFlight;
-extern std::mutex g_depMu;
 extern HWND g_depWnd;
-extern std::atomic<bool> g_discovery;
 extern int g_dpi;
 extern HWND g_escWnd;
 extern HWND g_fileBtns[4];
@@ -390,7 +383,6 @@ extern HFONT g_fontTileAlias;
 extern HFONT g_fontUI;
 extern std::map<std::wstring, int> g_iconCache;
 extern HINSTANCE g_inst;
-extern std::atomic<bool> g_jyRun;
 extern std::map<std::wstring, std::wstring> g_lastInput;
 extern SOCKET g_listen;
 extern std::string g_localIp;
@@ -400,8 +392,6 @@ extern HWND g_logEdit;
 extern std::mutex g_logMu;
 extern HWND g_logWnd;
 extern HWND g_main;
-extern std::vector<SOCKET> g_mcSocks;
-extern std::mutex g_mcSocksMu;
 extern int g_port;
 extern HWND g_prankWnd;
 extern std::mutex g_procBufMu;
@@ -421,6 +411,7 @@ extern std::vector<RoomMember> g_roomMembers;
 extern std::mutex g_roomMu;
 extern std::mutex g_roomMyMu;
 extern std::wstring g_roomMyName;
+extern std::wstring g_roomMyRealName;
 extern HWND g_roomWnd;
 extern std::atomic<bool> g_scrBlock;
 extern HBITMAP g_scrBmp;
@@ -438,7 +429,6 @@ extern std::mutex g_selMu;
 extern std::vector<std::string> g_selOrder;
 extern bool g_showLog;
 extern std::atomic<SOCKET> g_sockComd;
-extern std::atomic<SOCKET> g_sockMain;
 extern std::mutex g_stuMu;
 extern std::map<std::string, Student> g_students;
 extern const COLORREF kAccent;

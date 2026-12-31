@@ -64,6 +64,60 @@ int OnlineCount() {
     return n;
 }
 
+// ---------------------------------------------------------------------------
+// 聊天显示名：服务端备注名（注册表 HKCU\Software\CIM2Server\ChatAliases）
+//            > 学生端自报聊天名（MSG_ROOM_CTRL）> 主机名 > IP
+// ---------------------------------------------------------------------------
+static const wchar_t* kChatAliasPath = L"Software\\CIM2Server\\ChatAliases";
+
+static std::wstring LoadChatAlias(const std::string& ip) {
+    if (ip.empty()) return std::wstring();
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kChatAliasPath, 0, KEY_READ, &k) != ERROR_SUCCESS)
+        return std::wstring();
+    std::wstring name = Utf8ToWide(ip);
+    wchar_t buf[512] = {0};
+    DWORD type = 0, sz = sizeof(buf);
+    std::wstring out;
+    if (RegQueryValueExW(k, name.c_str(), nullptr, &type, (BYTE*)buf, &sz) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ))
+        out = buf;
+    RegCloseKey(k);
+    return out;
+}
+
+static void SaveChatAlias(const std::string& ip, const std::wstring& alias) {
+    if (ip.empty()) return;
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kChatAliasPath, 0, nullptr, 0,
+                        KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+        return;
+    std::wstring name = Utf8ToWide(ip);
+    if (alias.empty()) {
+        RegDeleteValueW(k, name.c_str());
+    } else {
+        RegSetValueExW(k, name.c_str(), 0, REG_SZ, (const BYTE*)alias.c_str(),
+                       (DWORD)((alias.size() + 1) * sizeof(wchar_t)));
+    }
+    RegCloseKey(k);
+}
+
+std::string ClientDisplayName(const std::shared_ptr<ClientConn>& c) {
+    if (!c) return std::string();
+    std::string ip, chatName, host;
+    {
+        std::lock_guard<std::mutex> ml(c->metaMu);
+        ip = c->ip;
+        chatName = c->chatName;
+        host = c->host;
+    }
+    std::wstring alias = LoadChatAlias(ip);
+    if (!alias.empty()) return WideToUtf8(alias);
+    if (!chatName.empty()) return chatName;
+    if (!host.empty()) return host;
+    return ip;
+}
+
 void RefreshClientList() {
     if (!g_list) return;
     SendMessageW(g_list, WM_SETREDRAW, FALSE, 0);
@@ -80,8 +134,10 @@ void RefreshClientList() {
                 ip = c->ip;
             }
             bool online = c->alive.load();
+            std::string disp = ClientDisplayName(c);
+            if (disp.empty()) disp = host;
 
-            std::wstring wh = Utf8ToWide(host);
+            std::wstring wh = Utf8ToWide(disp);
             std::string ipLabel = ip;
             size_t dot = ip.rfind('.');
             if (dot != std::string::npos && dot + 1 < ip.size())
@@ -379,9 +435,17 @@ static int IconForEntry(const FileEntry& e) {
 static void ClientThread(std::shared_ptr<ClientConn> c) {
     uint8_t type = 0;
     std::string payload;
+    bool helloSeen = false;
     while (c->alive.load() && RecvMsg(c->sock, type, payload)) {
         switch (type) {
         case MSG_HELLO: {
+            if (!helloSeen) {
+                // 握手完成：取消 10 秒首包超时，长连接的空闲/半开交给 TCP 保活判断
+                helloSeen = true;
+                DWORD noTimeout = 0;
+                setsockopt(c->sock, SOL_SOCKET, SO_RCVTIMEO,
+                           (const char*)&noTimeout, sizeof(noTimeout));
+            }
             size_t nl = payload.find('\n');
             std::lock_guard<std::mutex> ml(c->metaMu);
             if (nl != std::string::npos) {
@@ -473,6 +537,21 @@ static void ClientThread(std::shared_ptr<ClientConn> c) {
             }
             break;
         }
+        case MSG_ROOM_CTRL: {
+            // [u8 3][utf8 名字] = 学生端改了聊天室/显示名；CIM2 记下来用于列表与聊天标题
+            if (!payload.empty() && (uint8_t)payload[0] == 3) {
+                std::string nn = payload.substr(1);
+                Trim(nn);
+                if (!nn.empty() && nn.size() <= 96) {
+                    {
+                        std::lock_guard<std::mutex> ml(c->metaMu);
+                        c->chatName = nn;
+                    }
+                    PostMessageW(g_main, WM_APP_CLIENTS, 10, 0);
+                }
+            }
+            break;
+        }
         case MSG_ERROR:
             PostLog("\r\n[客户端错误] " + payload + "\r\n", false);
             break;
@@ -492,7 +571,42 @@ static void ClientThread(std::shared_ptr<ClientConn> c) {
             c->sock = INVALID_SOCKET;
         }
     }
-    PostMessageW(g_main, WM_APP_CLIENTS, 0, 0);
+    // wParam=1：请求主线程把已断开的条目从 g_clients 中移除并重映射各下标
+    PostMessageW(g_main, WM_APP_CLIENTS, 1, 0);
+}
+
+// 移除已断开的客户端条目，并把所有依赖下标的全局状态一起前移
+void PruneDeadClients() {
+    bool removed = false, chatLost = false;
+    {
+        std::lock_guard<std::mutex> lk(g_clientsMu);
+        for (size_t i = 0; i < g_clients.size();) {
+            auto c = g_clients[i];
+            if (c->alive.load()) { ++i; continue; }
+            {
+                std::lock_guard<std::mutex> sl(c->sendMu);
+                if (c->sock != INVALID_SOCKET) {
+                    closesocket(c->sock);
+                    c->sock = INVALID_SOCKET;
+                }
+            }
+            g_clients.erase(g_clients.begin() + (ptrdiff_t)i);
+            int ri = (int)i;
+            auto adjust = [ri, &chatLost](int& v) {
+                if (v == ri) { if (&v == &g_chatClient) chatLost = true; v = -1; }
+                else if (v > ri) --v;
+            };
+            adjust(g_sel);
+            adjust(g_chatClient);
+            adjust(g_fileClient);
+            adjust(g_procClient);
+            adjust(g_screenClientId);
+            adjust(g_prankTarget);
+            removed = true;
+        }
+    }
+    if (chatLost && g_chatWnd) AppendChatText(L"※ 对方已断开连接");
+    if (removed) PostLog("\r\n[客户端] 已移除掉线主机\r\n", false);
 }
 
 void AcceptThread() {
@@ -514,7 +628,31 @@ void AcceptThread() {
 
         int noDelay = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char*)&noDelay, sizeof(noDelay));
+        EnableTcpKeepAlive(s);
+        // 首包（MSG_HELLO）最多等 10 秒：只建连不发数据的连接不能永久占住接收线程
+        DWORD hsTimeout = 10000;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&hsTimeout, sizeof(hsTimeout));
 
+        {
+            // 同一 IP 重新连入（客户端重启/断线重连）：先断开旧连接，避免同一台机器出现两条记录
+            std::vector<SOCKET> stale;
+            {
+                std::lock_guard<std::mutex> lk(g_clientsMu);
+                for (auto& old : g_clients) {
+                    if (!old || !old->alive.load()) continue;
+                    std::string oip;
+                    {
+                        std::lock_guard<std::mutex> ml(old->metaMu);
+                        oip = old->ip;
+                    }
+                    if (oip == ip) {
+                        std::lock_guard<std::mutex> sl(old->sendMu);
+                        if (old->sock != INVALID_SOCKET) stale.push_back(old->sock);
+                    }
+                }
+            }
+            for (SOCKET os : stale) shutdown(os, SD_BOTH);
+        }
         {
             std::lock_guard<std::mutex> lk(g_clientsMu);
             g_clients.push_back(c);
@@ -597,16 +735,72 @@ bool MapScreenPoint(int mx, int my, uint16_t& nx, uint16_t& ny) {
     return true;
 }
 
-std::string GetLocalIPv4() {
+// 枚举本机所有已启用的 IPv4 网卡（跳过回环），按 IP 排序去重。
+// 不做任何自动打分：选哪块网卡由「设置 → 本机网卡 / IP」决定（与浮冰一致）。
+std::vector<NicAddr> EnumLocalIPv4() {
+    std::vector<NicAddr> out;
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                        GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG sz = 0;
+    ULONG rc = GetAdaptersAddresses(AF_INET, flags, nullptr, nullptr, &sz);
+    if (rc != ERROR_BUFFER_OVERFLOW || sz == 0) return out;
+    std::vector<unsigned char> buf(sz);
+    PIP_ADAPTER_ADDRESSES aa = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data());
+    if (GetAdaptersAddresses(AF_INET, flags, nullptr, aa, &sz) != NO_ERROR) return out;
+    for (; aa; aa = aa->Next) {
+        if (aa->OperStatus != IfOperStatusUp) continue;
+        if (aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        for (PIP_ADAPTER_UNICAST_ADDRESS ua = aa->FirstUnicastAddress; ua; ua = ua->Next) {
+            if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
+            char ip[64] = {0};
+            inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr)->sin_addr,
+                      ip, sizeof(ip));
+            if (!ip[0]) continue;
+            out.push_back({ std::string(ip), aa->FriendlyName ? aa->FriendlyName : L"" });
+        }
+    }
+    std::sort(out.begin(), out.end(),
+              [](const NicAddr& a, const NicAddr& b) { return a.ip < b.ip; });
+    out.erase(std::unique(out.begin(), out.end(),
+                          [](const NicAddr& a, const NicAddr& b) { return a.ip == b.ip; }),
+              out.end());
+    return out;
+}
+
+static bool IsValidIPv4Addr(const std::string& ip) {
+    in_addr a{};
+    return inet_pton(AF_INET, ip.c_str(), &a) == 1;
+}
+
+void SetSelectedLocalIp(const std::string& ip) {
+    std::lock_guard<std::mutex> lk(g_localIpMu);
+    g_localIpSel = IsValidIPv4Addr(ip) ? ip : std::string();
+}
+
+// 未在设置里指定网卡时：取默认路由出口地址（UDP connect 一下不真发包），失败再退回 gethostname
+static std::string AutoDetectLocalIPv4() {
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s != INVALID_SOCKET) {
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons(53);
+        a.sin_addr.s_addr = inet_addr("8.8.8.8");
+        connect(s, (sockaddr*)&a, sizeof(a));
+        sockaddr_in b{};
+        int n = sizeof(b);
+        getsockname(s, (sockaddr*)&b, &n);
+        closesocket(s);
+        char buf[32] = {0};
+        inet_ntop(AF_INET, &b.sin_addr, buf, sizeof(buf));
+        if (buf[0] && strcmp(buf, "0.0.0.0") != 0) return buf;
+    }
     char host[256] = {0};
     if (gethostname(host, sizeof(host)) != 0) return "127.0.0.1";
-
     addrinfo hints{};
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     addrinfo* res = nullptr;
     if (getaddrinfo(host, nullptr, &hints, &res) != 0 || !res) return "127.0.0.1";
-
     std::string ip = "127.0.0.1";
     for (addrinfo* p = res; p; p = p->ai_next) {
         char buf[64] = {0};
@@ -618,6 +812,14 @@ std::string GetLocalIPv4() {
     }
     freeaddrinfo(res);
     return ip;
+}
+
+std::string GetLocalIPv4() {
+    {
+        std::lock_guard<std::mutex> lk(g_localIpMu);
+        if (!g_localIpSel.empty()) return g_localIpSel;
+    }
+    return AutoDetectLocalIPv4();
 }
 
 // ---------------------------------------------------------------------------
@@ -673,9 +875,13 @@ LRESULT CALLBACK ChatProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         HWND btn = CreateWindowExW(0, L"BUTTON", L"发送",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
             0, 0, 0, 0, h, (HMENU)(INT_PTR)IDC_CHAT_SEND, g_inst, nullptr);
+        HWND rn = CreateWindowExW(0, L"BUTTON", L"改名",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            0, 0, 0, 0, h, (HMENU)(INT_PTR)IDC_CHAT_RENAME, g_inst, nullptr);
         SendMessageW(g_chatLog, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         SendMessageW(g_chatIn, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         SendMessageW(btn, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        SendMessageW(rn, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         SetWindowSubclass(g_chatIn, ChatInputSubclass, 1, 0);
         ApplyDarkControlTheme(g_chatLog);
         ApplyDarkControlTheme(g_chatIn);
@@ -694,10 +900,14 @@ LRESULT CALLBACK ChatProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                        rc.bottom - pad * 3 - inH, TRUE);
         if (g_chatIn)
             MoveWindow(g_chatIn, pad, rc.bottom - pad - inH,
-                       rc.right - pad * 2 - Dp(80), inH, TRUE);
+                       rc.right - pad * 2 - Dp(156), inH, TRUE);
         HWND btn = GetDlgItem(h, IDC_CHAT_SEND);
         if (btn)
             MoveWindow(btn, rc.right - pad - Dp(70), rc.bottom - pad - inH,
+                       Dp(70), inH, TRUE);
+        HWND rn = GetDlgItem(h, IDC_CHAT_RENAME);
+        if (rn)
+            MoveWindow(rn, rc.right - pad - Dp(146), rc.bottom - pad - inH,
                        Dp(70), inH, TRUE);
         return 0;
     }
@@ -711,6 +921,30 @@ LRESULT CALLBACK ChatProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
         if (LOWORD(wp) == IDC_CHAT_SEND) {
             SendChatText();
+            return 0;
+        }
+        if (LOWORD(wp) == IDC_CHAT_RENAME) {
+            auto c = GetClient(g_chatClient);
+            if (!c) {
+                MessageBoxW(h, L"目标客户端已断开。", L"提示", MB_ICONINFORMATION);
+                return 0;
+            }
+            std::string ip = c->ip;
+            std::wstring cur = LoadChatAlias(ip);
+            std::wstring out;
+            if (PromptTextEx(h, L"改名", L"给对方设置显示名（留空恢复学生端自报名字）：", cur, out)) {
+                // 去掉首尾空白
+                size_t a = out.find_first_not_of(L" \t\r\n");
+                size_t b = out.find_last_not_of(L" \t\r\n");
+                if (a == std::wstring::npos) out.clear();
+                else out = out.substr(a, b - a + 1);
+                if (out.size() > 24) out = out.substr(0, 24);
+                SaveChatAlias(ip, out);
+                UpdateChatWindowTitle();
+                RefreshClientList();
+                if (out.empty()) AppendChatText(L"※ 已恢复显示对方自报的名字");
+                else AppendChatText(L"※ 已将对方显示名改为「" + out + L"」");
+            }
             return 0;
         }
         break;
@@ -729,17 +963,20 @@ LRESULT CALLBACK ChatProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
+void UpdateChatWindowTitle() {
+    if (!g_chatWnd) return;
+    auto c = GetClient(g_chatClient);
+    std::wstring title = c ? (L"CIM2 聊天 - " + Utf8ToWide(ClientDisplayName(c)))
+                           : std::wstring(L"CIM2 聊天 - (已断开)");
+    SetWindowTextW(g_chatWnd, title.c_str());
+}
+
 void CreateChatWindow(int clientIdx) {
     auto c = GetClient(clientIdx);
     if (!c) return;
 
     g_chatClient = clientIdx;
-    std::string host;
-    {
-        std::lock_guard<std::mutex> ml(c->metaMu);
-        host = c->host.empty() ? c->ip : c->host;
-    }
-    std::wstring title = L"CIM2 聊天 - " + Utf8ToWide(host);
+    std::wstring title = L"CIM2 聊天 - " + Utf8ToWide(ClientDisplayName(c));
 
     g_chatWnd = CreateWindowExW(0, L"CIM2SChat", title.c_str(),
         WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT,
@@ -760,13 +997,7 @@ void OpenChatWindow() {
 
     if (g_chatWnd) {
         g_chatClient = g_sel;
-        std::string host;
-        {
-            std::lock_guard<std::mutex> ml(c->metaMu);
-            host = c->host.empty() ? c->ip : c->host;
-        }
-        std::wstring title = L"CIM2 聊天 - " + Utf8ToWide(host);
-        SetWindowTextW(g_chatWnd, title.c_str());
+        UpdateChatWindowTitle();
         ShowWindow(g_chatWnd, SW_SHOW);
         SetForegroundWindow(g_chatWnd);
         return;

@@ -287,6 +287,8 @@ RECT g_frameRect{};
 bool g_controlEnabled = false;
 bool g_blockLocal = false;
 std::string g_localIp = "127.0.0.1";
+std::string g_localIpSel;              // 设置里选定的网卡 IP（空 = 自动）
+std::mutex g_localIpMu;
 
 // 反截屏 / 投递方式 / 画质 / 托盘 / 设置
 bool g_antiCapture = true;
@@ -308,10 +310,52 @@ NOTIFYICONDATAW g_nid{};
 #define WDA_EXCLUDEFROMCAPTURE 0x00000011
 #endif
 
+// 反截屏只使用「完全不可见」档 WDA_EXCLUDEFROMCAPTURE（截屏里透出窗口背后的内容），
+// 不再退到 WDA_MONITOR（那会在截屏里留下一个黑块）。
+// 有的窗口在 WM_CREATE 阶段（尚未显示）调用可能失败，这里挂一个轻量重试定时器，
+// 显示出来后自动补上；窗口销毁时定时器随线程消息队列自动清理。
+static const UINT_PTR kAntiCapRetryTimer = 0xAC01;
+
+static VOID CALLBACK AntiCapRetryProc(HWND h, UINT, UINT_PTR id, DWORD) {
+    if (!IsWindow(h) || !g_antiCapture) {
+        KillTimer(h, id);
+        return;
+    }
+    if (SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE))
+        KillTimer(h, id);
+}
+
 void ApplyAntiCapture(HWND h) {
-    if (!h || !g_antiCapture) return;
-    if (!SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE))
-        SetWindowDisplayAffinity(h, WDA_MONITOR);
+    if (!h) return;
+    if (!g_antiCapture) {
+        KillTimer(h, kAntiCapRetryTimer);
+        SetWindowDisplayAffinity(h, WDA_NONE);
+        return;
+    }
+    DWORD cur = 0;
+    GetWindowDisplayAffinity(h, &cur);
+    if (cur == WDA_EXCLUDEFROMCAPTURE) {
+        KillTimer(h, kAntiCapRetryTimer);
+        return;
+    }
+    if (SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE)) {
+        KillTimer(h, kAntiCapRetryTimer);
+        return;
+    }
+    SetTimer(h, kAntiCapRetryTimer, 250, AntiCapRetryProc);
+}
+
+static BOOL CALLBACK AntiCapEnumProc(HWND h, LPARAM) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid == GetCurrentProcessId())
+        ApplyAntiCapture(h);
+    return TRUE;
+}
+
+// 设置里开关变化后，对进程内所有顶层窗口统一生效（含已打开的对话框）
+void ApplyAntiCaptureAll() {
+    EnumWindows(AntiCapEnumProc, 0);
 }
 
 void SaveSettings() {
@@ -323,6 +367,13 @@ void SaveSettings() {
     RegSetValueExW(k, L"AntiCapture", 0, REG_DWORD, (const BYTE*)&ac, sizeof(ac));
     RegSetValueExW(k, L"DeployBat", 0, REG_DWORD, (const BYTE*)&bat, sizeof(bat));
     RegSetValueExW(k, L"ComdPort", 0, REG_DWORD, (const BYTE*)&g_comdPort, sizeof(DWORD));
+    {
+        std::string cur;
+        { std::lock_guard<std::mutex> lk(g_localIpMu); cur = g_localIpSel; }
+        std::wstring wip = Utf8ToWide(cur);
+        RegSetValueExW(k, L"LocalIp", 0, REG_SZ, (const BYTE*)wip.c_str(),
+                       (DWORD)((wip.size() + 1) * sizeof(wchar_t)));
+    }
     RegCloseKey(k);
 }
 
@@ -340,6 +391,13 @@ void LoadSettings() {
     sz = sizeof(v);
     if (RegQueryValueExW(k, L"ComdPort", nullptr, &type, (BYTE*)&v, &sz) == ERROR_SUCCESS)
         if (v > 0 && v <= 65535) g_comdPort = (int)v;
+    {
+        wchar_t ipb[64] = {0};
+        DWORD sz2 = sizeof(ipb), type2 = 0;
+        if (RegQueryValueExW(k, L"LocalIp", nullptr, &type2, (BYTE*)ipb, &sz2) == ERROR_SUCCESS &&
+            (type2 == REG_SZ || type2 == REG_EXPAND_SZ))
+            SetSelectedLocalIp(WideToUtf8(ipb));
+    }
     RegCloseKey(k);
 }
 

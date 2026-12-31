@@ -30,8 +30,8 @@
 // ---------------------------------------------------------------------------
 static const wchar_t* kPrankNames[9] = {
     L"上帝之鞭", L"凌雪坚冰", L"万象沉寂", L"以假乱真",
-    L"故弄玄虚（反截屏）", L"永久弹窗地狱", L"鼠标囚笼", L"数字瘟疫爆发",
-    L"蓝屏死机降临"
+    L"故弄玄虚", L"永久弹窗", L"鼠标囚笼", L"数字瘟疫",
+    L"蓝屏死机"
 };
 static const wchar_t* kEscNames[10] = {
     L"解封USB枢纽", L"炸毁网络枷锁", L"猎杀极域核心",
@@ -106,7 +106,7 @@ LRESULT CALLBACK PrankProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(b, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         }
         int by = Dp(28) + 5 * (bh + gap) + Dp(4);
-        HWND l1 = CreateWindowExW(0, L"STATIC", L"时长(秒, 0=默认):",
+        HWND l1 = CreateWindowExW(0, L"STATIC", L"时长(秒, 0=完整一遍):",
             WS_CHILD | WS_VISIBLE, m, by + Dp(6), Dp(110), Dp(24), h, nullptr, g_inst, nullptr);
         HWND e1 = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0",
             WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL,
@@ -128,8 +128,8 @@ LRESULT CALLBACK PrankProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             m + Dp(470), by, Dp(120), Dp(36), h,
             (HMENU)(INT_PTR)IDC_TOOL_CLOSE, g_inst, nullptr);
         HWND hint = CreateWindowExW(0, L"STATIC",
-            L"提示：部分效果时长填 0 表示一直保持，需要点“停止攻击”才结束。\r\n"
-            L"参数含义：凌雪坚冰=空格次数；数字瘟疫爆发=文件夹数量；其它多数可忽略。",
+            L"提示：上帝之鞭时长填 0 表示完整播放一遍；其它多数时长填 0 表示一直保持，需点“停止攻击”才结束。\r\n"
+            L"参数含义：凌雪坚冰=空格次数；数字瘟疫=文件夹数量；其它多数可忽略。",
             WS_CHILD | WS_VISIBLE, m, by + Dp(46), Dp(660), Dp(56),
             h, nullptr, g_inst, nullptr);
         HWND kids[] = {l1, e1, l2, e2, stop, close, hint};

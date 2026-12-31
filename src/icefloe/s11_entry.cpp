@@ -126,6 +126,33 @@ static bool RegisterClasses() {
     return true;
 }
 
+
+// 独占绑定监听端口：从 basePort 起尝试 count 个端口，成功返回 socket 并回填 outPort
+static SOCKET BindExclusiveListener(uint16_t basePort, int count, uint16_t& outPort) {
+    for (int i = 0; i < count; ++i) {
+        int port = (int)basePort + i;
+        if (port > 65535) break;
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) return INVALID_SOCKET;
+#ifdef SO_EXCLUSIVEADDRUSE
+        BOOL excl = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char*)&excl, sizeof(excl));
+#endif
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = INADDR_ANY;
+        a.sin_port = htons((u_short)port);
+        if (bind(s, (sockaddr*)&a, sizeof(a)) == SOCKET_ERROR ||
+            listen(s, SOMAXCONN) == SOCKET_ERROR) {
+            closesocket(s);
+            continue;
+        }
+        outPort = (uint16_t)port;
+        return s;
+    }
+    return INVALID_SOCKET;
+}
+
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     g_inst = inst;
     SetProcessDPIAware();
@@ -140,6 +167,14 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         return 0;
     }
     if (argv) { LocalFree(argv); argv = nullptr; }
+
+    // 单实例保护：同一会话只允许一个浮冰服务端（双开会顺延端口、各自占 HTTP、重复群发并互写注册表）
+    HANDLE hServerSingle = CreateMutexW(nullptr, TRUE, L"Local\\IceFloeServer_SingleInstance_v1");
+    if (hServerSingle && GetLastError() == ERROR_ALREADY_EXISTS) {
+        MessageBoxW(nullptr, L"浮冰服务端已经在运行，请勿重复启动。", L"IceFloe",
+                    MB_OK | MB_ICONINFORMATION);
+        return 0;
+    }
 
     LoadSettings();
     LoadTileAliases();
@@ -184,55 +219,42 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     UpdateWindow(g_main);
     PostMessageW(g_main, WM_APP_TUTORIAL, 0, 0);
 
-    // TCP 监听
-    g_listen = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    sockaddr_in la{};
-    la.sin_family = AF_INET;
-    la.sin_addr.s_addr = INADDR_ANY;
-    la.sin_port = htons((u_short)g_port);
-    BOOL yes = TRUE;
-    setsockopt(g_listen, SOL_SOCKET, SO_REUSEADDR, (char*)&yes, sizeof(yes));
-    if (bind(g_listen, (sockaddr*)&la, sizeof(la)) == SOCKET_ERROR || listen(g_listen, 8) == SOCKET_ERROR) {
-        Log("监听端口失败：" + std::to_string(g_port) + "，错误码 " +
-            std::to_string(WSAGetLastError()));
-    } else {
-        Log("服务端监听 0.0.0.0:" + std::to_string(g_port));
-        std::thread(AcceptThread).detach();
+    // TCP 监听：独占绑定（Windows 下 SO_REUSEADDR 允许两个进程同时绑 6600，
+    // 连接归属不确定 -> CIM2/浮冰/旧版同时开时只有部分客户端能连上，且完全静默）。
+    // 端口被占用时自动向后顺延 20 个端口，并把实际端口写回 g_port（客户端配置同步使用）。
+    {
+        uint16_t chosen = 0;
+        g_listen = BindExclusiveListener((uint16_t)g_port, 20, chosen);
+        if (g_listen == INVALID_SOCKET) {
+            Log("监听端口失败：从 " + std::to_string(g_port) + " 起 20 个端口全部被占用，错误码 " +
+                std::to_string(WSAGetLastError()));
+            MessageBoxW(g_main,
+                        L"TCP 端口被占用（6600 起连续 20 个端口都无法绑定），\n"
+                        L"客户端将无法回连。请关闭占用端口的程序（如 CIM2 / 旧版实例）后重试，\n"
+                        L"或在「设置」里换一个端口。",
+                        L"IceFloe 启动提示", MB_OK | MB_ICONWARNING);
+        } else {
+            if (chosen != (uint16_t)g_port) {
+                Log("端口 " + std::to_string(g_port) + " 已被占用，已自动改用端口 " +
+                    std::to_string(chosen));
+                g_port = (int)chosen;
+            }
+            Log("服务端监听 0.0.0.0:" + std::to_string(g_port));
+            std::thread(AcceptThread).detach();
+        }
     }
 
-    // 组播监听：在所有活跃网卡（物理 + VMware VMnet1/VMnet8）加入 224.50.50.42，
-    // 自动发现任意网段的学生机；命令发送 socket 不绑死单网卡，单播走路由、组播逐网卡发。
+    // 命令发送 socket：组播/单播都从「设置」里选定的那块网卡发出
     g_sockComd.store(MakeComdSock());
-    std::vector<SOCKET> mcSocks = MakeAllMcSocks("224.50.50.42", JY_PORT);
-    {
-        std::lock_guard<std::mutex> lk(g_mcSocksMu);
-        g_mcSocks = mcSocks;
-    }
-    g_sockMain.store(mcSocks.empty() ? INVALID_SOCKET : mcSocks.front());
-    g_jyRun.store(true);
-    Log("本机网卡 IP：" + GetLocalIPv4() + "（按学生网段/极域组播自动判定，可在「设置」里手动切换）");
-    if (!mcSocks.empty()) {
-        for (SOCKET s : mcSocks) std::thread(JyRecvThread, s).detach();
-        Log("已通过 " + std::to_string(mcSocks.size()) +
-            " 块网卡加入组播 224.50.50.42:4988（接收极域 LOGI/MESS 宣告）");
-    } else {
-        Log("无法加入极域组播 224.50.50.42（请检查防火墙/网卡）。仍可用“添加”手动指定目标。");
-    }
+    Log("本机网卡 IP：" + GetLocalIPv4() + "（可在「设置」里切换）");
 
     // 投递用 HTTP 服务随程序启动常驻（8000 起自动选端口），并预先准备好内嵌客户端。
     // Windows 防火墙若弹窗，请允许本程序访问专用+公用网络，否则学生机无法下载。
-    if (PrepareClientFile()) EnsureHttpServer();
+    PrepareClientFile();
+    EnsureHttpServer();
 
-    // 主动发现：持续探测新上线的极域学生机并自动投递客户端
-    std::thread(DiscoveryThread).detach();
-    // 周期巡检：兜底重试自动上线
-    std::thread(SweepThread).detach();
-    // 启动即一键投递：向组播群发一次上线指令（仅学生所在网卡，避免多网卡 URL 竞争）
-    std::thread([]() {
-        // 等主动发现首轮（3 秒）拿到真实学生 IP，再按学生所在网卡群发，避免无关网卡 URL 竞争
-        Sleep(4500);
-        MulticastDeployShot();
-    }).detach();
+    // 启动后往 224.50.50.42 群发一次投递指令；之后服务器一直开着，等客户端回连。
+    std::thread([]() { Sleep(1500); MulticastDeployShot(); }).detach();
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
@@ -240,13 +262,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         DispatchMessageW(&msg);
     }
 
-    g_jyRun.store(false);
-    {
-        std::lock_guard<std::mutex> lk(g_mcSocksMu);
-        for (SOCKET s : g_mcSocks) closesocket(s);
-        g_mcSocks.clear();
-    }
-    g_sockMain.store(INVALID_SOCKET);
     {
         SOCKET c = g_sockComd.exchange(INVALID_SOCKET);
         if (c != INVALID_SOCKET) closesocket(c);

@@ -109,8 +109,8 @@ static void BuildTutorialSteps() {
         add(UnionScreen(g_btn[6], g_btn[7]), L"进程猎杀 · 入侵主机",
             L"进程猎杀=结束或禁止对方进程；\n入侵主机=把客户端投放到学生机上自动运行。");
     if (g_btn[8] && g_btn[9])
-        add(UnionScreen(g_btn[8], g_btn[9]), L"核心配置 · 切断链路",
-            L"核心配置=反截屏保护、投递方式、监听端口；\n切断链路=断开与当前目标客户端的连接。");
+        add(UnionScreen(g_btn[8], g_btn[9]), L"设置 · 切断链路",
+            L"设置=反截屏保护、空降方式、COMD 端口；\n切断链路=断开与当前目标客户端的连接。");
     if (g_log)
         add(ScreenRectOf(g_log), L"输出区",
             L"所有操作结果与客户端消息都会显示在这里。\n教程结束，开始使用吧！");
@@ -470,7 +470,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             "  [枷锁粉碎]   = 解除极域封锁 10 式（见下）\r\n"
             "  [进程猎杀]   = 查看/结束/冻结对方的进程\r\n"
             "  [入侵主机]   = 把客户端投递到学生机并自动运行\r\n"
-            "  [核心配置]   = 反截屏/投递方式/端口\r\n"
+            "  [设置]       = 反截屏保护 / 空降方式 / COMD 端口\r\n"
             "  [切断链路]   = 断开与目标的连接\r\n"
             "------------------------------------------------------------\r\n"
             "幻灵攻击 9 式：\r\n"
@@ -479,10 +479,10 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             "  万象沉寂     = 全屏黑掉 N 秒\r\n"
             "  以假乱真     = 全屏显示一张指定图片\r\n"
             "  故弄玄虚     = 本人看得到、截屏全黑的透明层\r\n"
-            "  永久弹窗地狱 = 关不掉还到处乱跑的弹窗\r\n"
+            "  永久弹窗     = 关不掉还到处乱跑的弹窗\r\n"
             "  鼠标囚笼     = 鼠标被圈进笼子（Ctrl+Alt+Shift+F9 解）\r\n"
-            "  数字瘟疫爆发 = 桌面生成一堆 You are hacked!!! 文件夹\r\n"
-            "  蓝屏死机降临 = 全屏弹出以假乱真的蓝屏死机画面\r\n"
+            "  数字瘟疫     = 桌面生成一堆 You are hacked!!! 文件夹\r\n"
+            "  蓝屏死机     = 全屏弹出以假乱真的蓝屏死机画面\r\n"
             "------------------------------------------------------------\r\n"
             "枷锁粉碎 10 式：\r\n"
             "  解封USB枢纽  = 解除 U 盘封禁\r\n"
@@ -636,7 +636,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                         std::string host, info;
                         {
                             std::lock_guard<std::mutex> ml(c->metaMu);
-                            host = c->host.empty() ? c->ip : c->host;
+                            host = ClientDisplayName(c);
                             info = c->sysinfo;
                         }
                         PostLog("======== 系统信息: " + host + " ========\r\n" + info + "\r\n", true);
@@ -673,7 +673,9 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         FlushLog();
         return 0;
     case WM_APP_CLIENTS:
+        PruneDeadClients();
         RefreshClientList();
+        UpdateChatWindowTitle();
         return 0;
     case WM_APP_CHAT: {
         std::string text;
@@ -683,8 +685,13 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (!text.empty()) {
             if (!g_chatWnd && g_sel >= 0) CreateChatWindow(g_sel);
-            if (g_chatWnd) AppendChatText(L"客户端: " + Utf8ToWide(text));
-            else PostLog("\r\n[聊天] " + text + "\r\n", false);
+            if (g_chatWnd) {
+                auto cc = GetClient(g_chatClient);
+                std::wstring who = cc ? Utf8ToWide(ClientDisplayName(cc)) : L"客户端";
+                AppendChatText(who + L": " + Utf8ToWide(text));
+            } else {
+                PostLog("\r\n[聊天] " + text + "\r\n", false);
+            }
         }
         return 0;
     }
@@ -724,7 +731,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             GetCursorPos(&pt);
             HMENU m = CreatePopupMenu();
             AppendMenuW(m, MF_STRING, IDM_TRAY_SHOW, L"打开主界面");
-            AppendMenuW(m, MF_STRING, IDM_TRAY_SETTINGS, L"核心配置");
+            AppendMenuW(m, MF_STRING, IDM_TRAY_SETTINGS, L"设置");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(m, MF_STRING, IDM_TRAY_QUIT, L"退出");
             SetForegroundWindow(h);
@@ -968,6 +975,8 @@ static int GetDlgInt(HWND h, int id, int def) {
     return v > 0 ? v : def;
 }
 
+static std::vector<NicAddr> g_setNics;   // 设置窗口打开时枚举的本机网卡列表
+
 static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -997,6 +1006,32 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             m + Dp(96), y, Dp(90), Dp(26), h,
             (HMENU)(INT_PTR)IDC_SET_COMDPORT, g_inst, nullptr);
         y += Dp(40);
+        // 本机网卡 / IP：不做自动打分，多网卡（有线 + 无线 + VMware/Hyper-V 虚拟网卡）
+        // 时由这里手动指定投递下载地址与客户端回连使用哪块网卡（与浮冰一致）
+        HWND lnic = CreateWindowExW(0, L"STATIC", L"本机网卡 / IP（投递下载地址、客户端回连都走这块网卡）：",
+            WS_CHILD | WS_VISIBLE, m, y + Dp(3), Dp(440), lh, h, nullptr, g_inst, nullptr);
+        y += Dp(28);
+        HWND nic = CreateWindowExW(0, L"COMBOBOX", L"",
+            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+            m, y, Dp(440), Dp(240), h, (HMENU)(INT_PTR)IDC_SET_NIC, g_inst, nullptr);
+        {
+            g_setNics = EnumLocalIPv4();
+            std::string cur;
+            { std::lock_guard<std::mutex> lk(g_localIpMu); cur = g_localIpSel; }
+            std::wstring autoItem = L"自动（默认路由出口，当前：" + Utf8ToWide(GetLocalIPv4()) + L"）";
+            SendMessageW(nic, CB_ADDSTRING, 0, (LPARAM)autoItem.c_str());
+            int sel = 0;
+            for (size_t i = 0; i < g_setNics.size(); ++i) {
+                std::wstring item = Utf8ToWide(g_setNics[i].ip) + L"  —  " +
+                                    (g_setNics[i].name.empty() ? L"网卡" : g_setNics[i].name);
+                SendMessageW(nic, CB_ADDSTRING, 0, (LPARAM)item.c_str());
+                if (!cur.empty() && g_setNics[i].ip == cur) sel = (int)i + 1;
+            }
+            if (g_setNics.empty())
+                SendMessageW(nic, CB_ADDSTRING, 0, (LPARAM)L"（未检测到可用 IPv4 网卡）");
+            SendMessageW(nic, CB_SETCURSEL, sel, 0);
+        }
+        y += Dp(34);
         HWND hint = CreateWindowExW(0, L"STATIC",
             L"提示：设置保存在 HKCU\\Software\\CIM2Server。\r\n"
             L"COMD 端口是极域接收远程命令的 UDP 端口（默认 4988）。\r\n"
@@ -1009,7 +1044,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         HWND close = CreateWindowExW(0, L"BUTTON", L"关闭",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, m + Dp(136), y, Dp(120), Dp(36), h,
             (HMENU)(INT_PTR)IDC_SET_CLOSE, g_inst, nullptr);
-        HWND kids[] = {l1, r1, r2, l2, ep, hint, save, close};
+        HWND kids[] = {ac, l1, r1, r2, l2, ep, lnic, nic, hint, save, close};
         for (HWND k : kids) SendMessageW(k, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         EnableDarkTitleBar(h);
         ApplyAntiCapture(h);
@@ -1034,12 +1069,24 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                           == BST_CHECKED;
             int p = GetDlgInt(h, IDC_SET_COMDPORT, 0);
             g_comdPort = (p > 0 && p <= 65535) ? p : 0;
-            SaveSettings();
-            ApplyAntiCapture(g_main);
-            if (g_antiCapture) {
-                if (g_screenWnd) ApplyAntiCapture(g_screenWnd);
+            std::string oldSel, newSel;
+            { std::lock_guard<std::mutex> lk(g_localIpMu); oldSel = g_localIpSel; }
+            {
+                int sel = (int)SendDlgItemMessageW(h, IDC_SET_NIC, CB_GETCURSEL, 0, 0);
+                if (sel >= 1 && (size_t)sel <= g_setNics.size()) newSel = g_setNics[sel - 1].ip;
+                SetSelectedLocalIp(newSel);
             }
-            PostLog("\r\n[设置] 已保存\r\n", false);
+            { std::lock_guard<std::mutex> lk(g_localIpMu); newSel = g_localIpSel; }
+            SaveSettings();
+            ApplyAntiCaptureAll();
+            if (newSel != oldSel) {
+                g_localIp = GetLocalIPv4();
+                ResetDeployFile();     // 用新 IP 重写内嵌客户端的回连配置
+                PostLog("\r\n[设置] 本机网卡已切换为 " + g_localIp +
+                        "，内嵌客户端回连地址已更新，请重新空降客户端。\r\n", false);
+            } else {
+                PostLog("\r\n[设置] 已保存\r\n", false);
+            }
             MessageBoxW(h, L"配置已保存。", L"提示", MB_ICONINFORMATION | MB_TOPMOST);
         } else if (id == IDC_SET_CLOSE || id == IDCANCEL) {
             DestroyWindow(h);
@@ -1065,7 +1112,7 @@ void OpenSettingsWindow() {
     }
     g_settingsWnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"CIM2Settings",
         L"CIM2 - 设置", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        CW_USEDEFAULT, CW_USEDEFAULT, Dp(520), Dp(340),
+        CW_USEDEFAULT, CW_USEDEFAULT, Dp(520), Dp(430),
         g_main, nullptr, g_inst, nullptr);
     if (!g_settingsWnd) return;
     ShowWindow(g_settingsWnd, SW_SHOW);
@@ -1246,31 +1293,34 @@ static bool RegisterWindowClasses(HINSTANCE inst) {
     return true;
 }
 
-static bool StartListen(int port) {
-    g_listen = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (g_listen == INVALID_SOCKET) return false;
-
-    BOOL yes = TRUE;
-    setsockopt(g_listen, SOL_SOCKET, SO_REUSEADDR, (char*)&yes, sizeof(yes));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons((u_short)port);
-
-    if (bind(g_listen, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
-        closesocket(g_listen);
-        g_listen = INVALID_SOCKET;
-        return false;
+// 独占绑定监听端口：从 basePort 起顺延尝试 20 个端口。
+// Windows 下 SO_REUSEADDR 会让两个进程同时绑 6600 成功（连接归属不确定），
+// 必须用 SO_EXCLUSIVEADDRUSE 独占；端口被占用时自动换端口并把实际端口写回 g_port。
+static bool StartListen(int basePort, int& outPort) {
+    for (int i = 0; i < 20; ++i) {
+        int port = basePort + i;
+        if (port > 65535) break;
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) break;
+#ifdef SO_EXCLUSIVEADDRUSE
+        BOOL excl = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char*)&excl, sizeof(excl));
+#endif
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = INADDR_ANY;
+        addr.sin_port = htons((u_short)port);
+        if (bind(s, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR ||
+            listen(s, SOMAXCONN) == SOCKET_ERROR) {
+            closesocket(s);
+            continue;
+        }
+        g_listen = s;
+        outPort = port;
+        std::thread(AcceptThread).detach();
+        return true;
     }
-    if (listen(g_listen, SOMAXCONN) == SOCKET_ERROR) {
-        closesocket(g_listen);
-        g_listen = INVALID_SOCKET;
-        return false;
-    }
-
-    std::thread(AcceptThread).detach();
-    return true;
+    return false;
 }
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
@@ -1283,6 +1333,13 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
         int mode = (argc > 4) ? _wtoi(argv[4]) : fx::TERM_CIM2_LAUNCH;
         FxConsoleMode((unsigned)wcstoul(argv[2], nullptr, 10), _wtoi(argv[3]), mode);
         LocalFree(argv);
+        return 0;
+    }
+    // 单实例保护：同一会话只允许一个 CIM2 服务端（双开会顺延端口、各自占 HTTP、互写注册表）
+    HANDLE hServerSingle = CreateMutexW(nullptr, TRUE, L"Local\\CIM2Server_SingleInstance_v1");
+    if (hServerSingle && GetLastError() == ERROR_ALREADY_EXISTS) {
+        MessageBoxW(nullptr, L"CIM2 服务端已经在运行，请勿重复启动。", L"CIM2",
+                    MB_OK | MB_ICONINFORMATION);
         return 0;
     }
     if (argv && argc > 1) {
@@ -1332,17 +1389,32 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
 
     ShowWindow(g_main, show);
     UpdateWindow(g_main);
+    ApplyAntiCapture(g_main);
     PostMessageW(g_main, WM_APP_TUTORIAL, 0, 0);
 
-    if (!StartListen(g_port)) {
-        MessageBoxW(g_main, L"监听端口失败, 请检查端口是否被占用。", L"错误",
-                    MB_ICONERROR);
+    {
+        int chosenPort = 0;
+        if (!StartListen(g_port, chosenPort)) {
+            PostLog("[服务] TCP 端口被占用：" + std::to_string(g_port) +
+                    " 起连续 20 个端口都无法绑定，客户端将无法回连。\r\n", false);
+            MessageBoxW(g_main,
+                        L"TCP 端口被占用（6600 起连续 20 个端口都无法绑定），\n"
+                        L"客户端将无法回连。请关闭占用端口的程序（如浮冰 / 旧版实例）后重试。",
+                        L"CIM2 启动提示", MB_OK | MB_ICONWARNING);
+        } else if (chosenPort != g_port) {
+            PostLog("[服务] 端口 " + std::to_string(g_port) + " 已被占用，已自动改用端口 " +
+                    std::to_string(chosenPort) + "\r\n", false);
+            g_port = chosenPort;
+        } else {
+            PostLog("[服务] 服务端监听 0.0.0.0:" + std::to_string(g_port) + "\r\n", false);
+        }
     }
 
     // 投递用 HTTP 服务随程序启动常驻（8000 起自动选端口）。
     // 若 Windows 弹出防火墙提示，请勾选"专用+公用"并允许访问，否则学生机无法下载。
     g_httpRunning.store(true);
     std::thread(HttpServerThread).detach();
+    for (int i = 0; i < 100 && g_httpPort.load() == 0; ++i) Sleep(20);   // 等端口确定再写日志
     if (PrepareDeployFile())
         PostLog("[投递] 内嵌客户端已准备就绪，HTTP 端口 " +
                 std::to_string(g_httpPort.load()) + "\r\n", false);

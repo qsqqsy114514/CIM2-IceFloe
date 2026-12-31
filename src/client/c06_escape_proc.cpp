@@ -581,6 +581,74 @@ int InjectDllIntoJy(const wchar_t* resName, const wchar_t* fileName) {
     return injected;
 }
 
+// ---------------------------------------------------------------------------
+// 提权执行：网络解禁的动作全部是管理员级
+// （\\.\TDNetFilter 设备、SERVICE_CHANGE_CONFIG、HKLM 写入、hosts 替换），
+// 客户端平时是普通权限跑起来的，直接在本地做会全部失败——这就是“点了没反应”。
+// ---------------------------------------------------------------------------
+static bool IsProcessElevated() {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    TOKEN_ELEVATION te{};
+    DWORD n = 0;
+    bool admin = false;
+    if (GetTokenInformation(tok, TokenElevation, &te, sizeof(te), &n))
+        admin = te.TokenIsElevated != 0;
+    CloseHandle(tok);
+    return admin;
+}
+
+// 以管理员身份重新拉起自身执行脱控动作，返回子进程退出码（-1=未执行/被取消）
+static int RunSelfElevated(const wchar_t* arg, DWORD timeoutMs) {
+    wchar_t exe[MAX_PATH] = {0};
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return -1;
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    sei.lpVerb = L"runas";
+    sei.lpFile = exe;
+    sei.lpParameters = arg;
+    sei.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&sei) || !sei.hProcess) return -1;
+    int rc = -1;                                    // -1=没跑起来/被取消；-2=等待超时
+    if (WaitForSingleObject(sei.hProcess, timeoutMs) == WAIT_OBJECT_0) {
+        DWORD code = 0;
+        if (GetExitCodeProcess(sei.hProcess, &code)) rc = (int)code;
+    } else {
+        rc = -2;
+    }
+    CloseHandle(sei.hProcess);
+    return rc;
+}
+
+// 只停服务、不改 disabled：禁用要重启才生效，还会把极域弄成半残
+static bool StopServiceSoft(const wchar_t* name) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = OpenServiceW(scm, name, SERVICE_STOP);
+    bool ok = false;
+    if (svc) {
+        SERVICE_STATUS st{};
+        ok = ControlService(svc, SERVICE_CONTROL_STOP, &st) != FALSE;
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return ok;
+}
+
+// 网络解禁的实际动作（需要管理员）。返回生效项数；
+// 由提权子进程（--jy-net-unlock）调用，也供已提权的客户端直接调用。
+int RunNetworkUnlockCore() {
+    int done = 0;
+    KillJyHelpers();                               // 先解开守护进程对设备的占用
+    if (SendNetFilterStopCmd()) ++done;            // 驱动层：关闭整网过滤
+    if (RemoveJyLsp()) ++done;                     // HTTP 层：摘极域 Winsock LSP
+    if (StopServiceSoft(L"TDNetFilter")) ++done;   // 设备断开，策略不会立刻回来
+    if (RestoreHosts()) ++done;                    // hosts 127.0.0.1 重定向
+    KillJyHelpers();                               // 再杀一遍，防止边解边被拉回
+    return done;
+}
+
 void RunEscapeAsync(uint8_t action) {
     std::thread([action] {
         switch (action) {
@@ -596,26 +664,40 @@ void RunEscapeAsync(uint8_t action) {
             break;
         }
         case ESC_NET_UNLOCK: {
-            // 第一步（保险）：先杀守护进程，防止边解边被拉回
-            int n1 = KillJyHelpers();
-            bool lsp = RemoveJyLsp();                    // Winsock LSP 摘除
-            bool dev = SendNetFilterStopCmd();           // TDNetFilter 驱动停止指令
-            bool svc = StopServiceHard(L"TDNetFilter");  // 停止并禁用限网服务
-            bool hosts = RestoreHosts();                 // hosts 恢复（去 127.0.0.1 重定向）
-            // 最后再杀一遍：彻底保险
-            int n2 = KillJyHelpers();
-            (void)n1;
-            (void)n2;
-            if (lsp || dev || svc || hosts)
-                NotifyFriendly(L"网络限制已经解除，现在可以正常上网啦。\n\n"
-                               L"本次处理：Winsock LSP 摘除、TDNetFilter 驱动停止指令、"
-                               L"限网服务停止并禁用、hosts 重定向恢复；\n"
-                               L"守护进程（MasterHelper / ProcHelper / GATESRV）"
-                               L"解限前后各击杀一遍。\n\n"
-                               L"记得上课也要认真听讲哦～", L"小提示");
-            else
+            // 网络解禁是管理员级操作，客户端平时是普通权限跑，直接做会“全员失败”。
+            // 已提权 → 直接做；未提权 → runas 拉起自身 --jy-net-unlock 子进程，
+            // 等它做完，用退出码（= 生效项数）回报结果，不会再静默失败。
+            int done = -1;
+            if (IsProcessElevated()) {
+                done = RunNetworkUnlockCore();
+            } else {
+                done = RunSelfElevated(L"--jy-net-unlock", 30000);
+                if (done == -1) {
+                    NotifyFriendly(L"解除网络限制需要管理员权限，但提权请求被取消或失败了。\n\n"
+                                   L"请关掉客户端，右键“以管理员身份运行”后再试一次～",
+                                   L"小提示");
+                    break;
+                }
+                if (done == -2) {
+                    NotifyFriendly(L"解禁动作已经交给管理员进程执行，但等它汇报时超时了。\n\n"
+                                   L"大概率已经解开，直接开浏览器试试；不行就再发一次命令～",
+                                   L"小提示");
+                    break;
+                }
+            }
+            if (done > 0) {
+                wchar_t msg[512];
+                wsprintfW(msg, L"网络限制已经解除，现在可以正常上网啦。\n\n"
+                               L"本次生效 %d 项：TDNetFilter 驱动停止指令、Winsock LSP 摘除、"
+                               L"限网服务停止、hosts 重定向恢复；\n"
+                               L"守护进程（MasterHelper / ProcHelper / GATESRV）解限前后各击杀一遍。\n\n"
+                               L"浏览器要重开一个才认新的 Winsock 配置。\n"
+                               L"记得上课也要认真听讲哦～", done);
+                NotifyFriendly(msg, L"小提示");
+            } else {
                 NotifyFriendly(L"没有找到极域的网络限制，也许本来就没开。\n\n"
                                L"如果现在能上网，就不用管它啦～", L"小提示");
+            }
             break;
         }
         case ESC_KILL_JY: {
@@ -641,33 +723,47 @@ void RunEscapeAsync(uint8_t action) {
             int n = InjectDllIntoJy(L"JY_UNLOCKINPUT", L"UnlockInput.dll");
             // 非注入的自挂钩实现：直通钩子参与钩子战，稳定排在极域钩子之前
             if (g_ui) PostMessageW(g_ui, WM_APP_UNLOCK_INPUT, 1, 0);
+#ifndef ICEFLOE_CLIENT
             if (n > 0)
                 NotifyFriendly(L"键盘和鼠标的限制已经解除（驱动级 + 注入双重解锁），"
                                L"现在可以自由操作了～", L"小提示");
             else
                 NotifyFriendly(L"已启用本地键鼠解锁（含驱动级指令）。\n\n"
                                L"（没有找到运行中的极域，仅解除了本机钩子限制）", L"小提示");
+#else
+            (void)n;  // 浮冰：注入之后什么也不做，不弹窗
+#endif
             break;
         }
         case ESC_UNLOCK_STOP: {
             if (g_ui) PostMessageW(g_ui, WM_APP_UNLOCK_INPUT, 0, 0);
+#ifndef ICEFLOE_CLIENT
             NotifyFriendly(L"键鼠锁定已经恢复。", L"小提示");
+#endif
             break;
         }
         case ESC_INJECT_BROADCAST: {
             int n = InjectDllIntoJy(L"JY_BROADCASTCTRL", L"BroadcastCtrl.dll");
+#ifndef ICEFLOE_CLIENT
             if (n > 0)
                 NotifyFriendly(L"广播窗口已经帮你处理好了，现在可以自由挪动和缩小啦～", L"小提示");
             else
                 NotifyFriendly(L"现在没有正在广播的极域窗口，暂时不用处理～", L"小提示");
+#else
+            (void)n;  // 浮冰：注入之后什么也不做，不弹窗
+#endif
             break;
         }
         case ESC_INJECT_HIDE: {
             int n = InjectDllIntoJy(L"JY_HIDECAPTURE", L"HideCapture.dll");
+#ifndef ICEFLOE_CLIENT
             if (n > 0)
                 NotifyFriendly(L"老师那边现在只能看到桌面，看不到你在做什么了～", L"小提示");
             else
                 NotifyFriendly(L"没有找到正在运行的极域，暂时不用隐藏窗口。", L"小提示");
+#else
+            (void)n;  // 浮冰：注入之后什么也不做，不弹窗
+#endif
             break;
         }
         case ESC_UNLOCK_APPS: {

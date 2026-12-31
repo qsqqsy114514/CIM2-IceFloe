@@ -158,7 +158,7 @@ LRESULT CALLBACK DeployProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (!no.empty()) g_depLastNo = no;
             LogW(L"[投递] 目标 " + Utf8ToWide(ip) + L"（本机 IP " + Utf8ToWide(GetLocalIPv4()) +
                  L"），开始投递客户端…");
-            std::thread(DeployBatch, std::vector<std::string>{ip}, false).detach();
+            std::thread(DeployBatch, std::vector<std::string>{ip}).detach();
             std::wstring st = L"已开始投递到 " + Utf8ToWide(ip) + L"，进度见主界面日志。";
             SetDlgItemTextW(h, IDC_DEP_STATUS, st.c_str());
             return 0;
@@ -171,7 +171,7 @@ LRESULT CALLBACK DeployProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             LogW(L"[投递] 批量投递给选中的 " + std::to_wstring(ips.size()) + L" 台学生…");
-            std::thread(DeployBatch, ips, false).detach();
+            std::thread(DeployBatch, ips).detach();
             std::wstring st = L"已开始投递给选中的 " + std::to_wstring(ips.size()) + L" 台学生，进度见主界面日志。";
             SetDlgItemTextW(h, IDC_DEP_STATUS, st.c_str());
             return 0;
@@ -221,7 +221,7 @@ static void OpenDeployWindow() {
 // ---------------------------------------------------------------------------
 // 主界面
 // ---------------------------------------------------------------------------
-static HWND g_btn[12] = {0};       // 工具栏：功能按钮
+static HWND g_btn[13] = {0};       // 工具栏：功能按钮
 static RECT g_area{};
 static int g_selCount = 0;
 static std::wstring g_status = L"就绪";
@@ -286,9 +286,9 @@ static void LayoutMain(HWND h) {
     g_area = {margin, headerH + toolbarH + Dp(4),
               rc.right - margin, rc.bottom - footerH - Dp(8)};
 
-    int bw = Dp(92), gap = Dp(6);
+    int bw = Dp(88), gap = Dp(5);
     int x = margin, y = headerH + Dp(10), bh = Dp(34);
-    for (int i = 0; i < 12; ++i) {
+    for (int i = 0; i < 13; ++i) {
         if (g_btn[i]) MoveWindow(g_btn[i], x, y, bw, bh, TRUE);
         x += bw + gap;
     }
@@ -304,7 +304,7 @@ static void DrawHeader(HDC dc, RECT rc) {
     SetTextColor(dc, kMuted);
     old = SelectObject(dc, g_fontSmall);
     RECT s{ Dp(22), Dp(42), rc.right, Dp(66) };
-    DrawTextW(dc, L"集体控制台  ·  组播发现  ·  一键上线整个机房", -1, &s,
+    DrawTextW(dc, L"集体控制台  ·  启动即群发一次  ·  等客户端回连", -1, &s,
               DT_LEFT | DT_SINGLELINE);
     SelectObject(dc, old);
     HPEN p = CreatePen(PS_SOLID, Dp(2), kAccent);
@@ -320,8 +320,13 @@ static void DrawTiles(HDC dc) {
     std::vector<Student> list;
     {
         std::lock_guard<std::mutex> lk(g_stuMu);
-        for (auto& kv : g_students) list.push_back(kv.second);
+        // 只有真正上线（客户端已连上）的机器才占磁贴。
+        for (auto& kv : g_students)
+            if (kv.second.conn) list.push_back(kv.second);
     }
+    // 本机网卡地址：组播投递会把自己也投上去，自己这台要标成「本机」而不是学号
+    std::set<std::string> localIps;
+    for (auto& n : EnumLocalIPv4()) localIps.insert(n.ip);
     std::sort(list.begin(), list.end(), [](const Student& a, const Student& b) {
         int na = atoi(IpLastOctet(a.ip).c_str());
         int nb = atoi(IpLastOctet(b.ip).c_str());
@@ -334,7 +339,7 @@ static void DrawTiles(HDC dc) {
         SetTextColor(dc, kMuted);
         HGDIOBJ old = SelectObject(dc, g_fontUI);
         RECT r = g_area;
-        DrawTextW(dc, L"还没有发现学生。\n\n请确认本机与极域在同一网络，或点击“添加”手动输入 IP / 学号。",
+        DrawTextW(dc, L"还没有学生上线。\n\n磁贴只显示已上线的学生：先用“投递”把客户端送到学生机，\n连上之后这里就会自动出现磁贴。",
                   -1, &r, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
         SelectObject(dc, old);
         return;
@@ -356,9 +361,15 @@ static void DrawTiles(HDC dc) {
         DrawRounded(dc, rc, Dp(10), sel ? kSelFill : kCard,
                     sel ? kAccent : kBorder, sel ? 2 : 1);
 
-        std::string last = IpLastOctet(s.ip);
-        std::wstring num = Utf8ToWide(last);
+        std::wstring num = Utf8ToWide(IpLastOctet(s.ip));
         std::wstring alias = TileAliasOf(s.ip);
+        // 组播投递连自己一起投：本机上线后显示「本机」，不显示学号
+        std::string netIp = TargetNetIp(s.ip);
+        bool isSelf = localIps.count(netIp) > 0 ||
+                      (!s.connIp.empty() && localIps.count(s.connIp) > 0) ||
+                      netIp.compare(0, 4, "127.") == 0 ||
+                      (!s.connIp.empty() && s.connIp.compare(0, 4, "127.") == 0);
+        if (isSelf) num = L"本机";
         SetBkMode(dc, TRANSPARENT);
         HGDIOBJ old = nullptr;
         if (!alias.empty()) {
@@ -448,13 +459,10 @@ static void PaintMain(HWND h) {
     std::wstring right;
     {
         std::lock_guard<std::mutex> lk(g_stuMu);
-        int online = 0, conn = 0;
-        for (auto& kv : g_students) {
-            if (kv.second.jyOnline) ++online;
+        int conn = 0;
+        for (auto& kv : g_students)
             if (kv.second.conn) ++conn;
-        }
-        right = L"在线 " + std::to_wstring(online) + L"   已连接 " +
-                std::to_wstring(conn) + L"   端口 " + std::to_wstring(g_port);
+        right = L"已连接 " + std::to_wstring(conn) + L"   端口 " + std::to_wstring(g_port);
     }
     RECT rr{ Dp(18), rc.bottom - Dp(26), rc.right - Dp(16), rc.bottom - Dp(4) };
     DrawTextW(mem, right.c_str(), -1, &rr, DT_RIGHT | DT_SINGLELINE);
@@ -600,7 +608,7 @@ static RECT UnionBtnRange(int from, int to) {
     RECT out{};
     bool first = true;
     for (int i = from; i <= to; ++i) {
-        if (i < 0 || i >= 12 || !g_btn[i]) continue;
+        if (i < 0 || i >= 13 || !g_btn[i]) continue;
         RECT r = ScreenRectOf(g_btn[i]);
         if (first) { out = r; first = false; }
         else { RECT tmp{}; UnionRect(&tmp, &out, &r); out = tmp; }
@@ -620,17 +628,18 @@ static void BuildTutorialSteps() {
         g_tutBodies.push_back(body);
     };
 
-    // 工具栏按钮：0投递 1聊天室 2恶搞 3脱控 4进程 5文件 6屏幕 7消息 8网址 9运行 10日志 11设置
-    add(UnionBtnRange(0, 1), L"投递客户端 · 聊天室",
-        L"投递让学生机自动运行客户端（新学生也会自动上线）；\n聊天室是全班一起聊的大房间。");
-    add(UnionBtnRange(2, 4), L"恶搞 · 脱控 · 进程管理",
-        L"批量恶搞（9 种特效，含上帝之鞭打击）、批量解除极域限制，\n以及远程进程管理。");
-    add(UnionBtnRange(5, 7), L"文件管理 · 屏幕监视 · 远程消息",
-        L"像资源管理器一样操作学生文件；\n实时查看屏幕；给选中设备弹消息。");
-    add(UnionBtnRange(8, 9), L"打开网址 · 远程运行",
-        L"一键让选中的设备打开网址，\n或直接运行某个程序。");
-    add(UnionBtnRange(10, 11), L"日志 · 设置",
-        L"日志记录所有操作回执；\n设置里有反截屏、主动发现、自动投递开关。\n教程结束，开始使用吧！");
+    // 工具栏按钮：0投递 1更新列表 2聊天室 3恶搞 4脱控 5进程 6文件 7屏幕 8消息 9网址 10运行 11日志 12设置
+    add(UnionBtnRange(0, 1), L"投递客户端 · 更新列表",
+        L"程序启动后会自动往 224.50.50.42 群发一次投递指令，之后一直等着客户端回连；\n"
+        L"「投递客户端」按学号/IP 单独投递；「更新列表」= 断开所有客户端后重新群发一次。");
+    add(UnionBtnRange(2, 4), L"聊天室 · 恶搞 · 脱控",
+        L"聊天室只邀请主界面选中的学生；\n批量恶搞（9 种特效，含上帝之鞭）、批量解除极域限制。");
+    add(UnionBtnRange(5, 7), L"进程管理 · 文件管理 · 屏幕监视",
+        L"远程进程管理；像资源管理器一样操作学生文件；\n实时查看屏幕。");
+    add(UnionBtnRange(8, 10), L"远程消息 · 打开网址 · 远程运行",
+        L"给选中设备弹消息、打开网址，\n或直接运行某个程序。");
+    add(UnionBtnRange(11, 12), L"日志 · 设置",
+        L"日志记录所有操作回执；\n设置里有反截屏、服务端口、画质和本机网卡切换。\n教程结束，开始使用吧！");
 }
 
 static void ApplyTutRingRegion(HWND h) {
@@ -979,14 +988,15 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         g_main = h;
         // 工具栏：功能按钮（同一层级）
         static const struct { int id; const wchar_t* t; } btns[] = {
-            {IDC_BTN_DEPLOY, L"投递客户端"}, {IDC_BTN_ROOM, L"聊天室"},
-            {IDC_BTN_PRANK, L"恶搞功能"}, {IDC_BTN_ESC, L"脱控功能"},
-            {IDC_BTN_PROC, L"进程管理"}, {IDC_BTN_FILE, L"文件管理"},
-            {IDC_BTN_SCREEN, L"屏幕监视"}, {IDC_BTN_MSG, L"远程消息"},
-            {IDC_BTN_URL, L"打开网址"}, {IDC_BTN_RUN, L"远程运行"},
-            {IDC_BTN_LOG, L"日志"}, {IDC_BTN_SET, L"设置"}
+            {IDC_BTN_DEPLOY, L"投递客户端"}, {IDC_BTN_REFRESH, L"更新列表"},
+            {IDC_BTN_ROOM, L"聊天室"}, {IDC_BTN_PRANK, L"恶搞功能"},
+            {IDC_BTN_ESC, L"脱控功能"}, {IDC_BTN_PROC, L"进程管理"},
+            {IDC_BTN_FILE, L"文件管理"}, {IDC_BTN_SCREEN, L"屏幕监视"},
+            {IDC_BTN_MSG, L"远程消息"}, {IDC_BTN_URL, L"打开网址"},
+            {IDC_BTN_RUN, L"远程运行"}, {IDC_BTN_LOG, L"日志"},
+            {IDC_BTN_SET, L"设置"}
         };
-        for (int i = 0; i < 12; ++i) {
+        for (int i = 0; i < 13; ++i) {
             g_btn[i] = CreateWindowExW(0, L"BUTTON", btns[i].t,
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, h,
                 (HMENU)(INT_PTR)btns[i].id, g_inst, nullptr);
@@ -994,8 +1004,8 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         LayoutMain(h);
         ApplyAntiCaptureMain();
-        Log("IceFloe 已启动。监听极域组播 224.50.50.42:4988，TCP 6600 接收客户端。");
-        Log("小提示：点击磁贴选中，双击查看屏幕，右键可重命名 / 移除磁贴 / 清除离线磁贴。启动时会向组播一键群发上线指令。");
+        Log("IceFloe 已启动。TCP " + std::to_string(g_port) + " 接收客户端，启动后向 224.50.50.42 群发一次投递指令。");
+        Log("小提示：点击磁贴选中，双击查看屏幕，右键可重命名 / 断开连接；「更新列表」= 断开所有客户端后重新群发一次。");
         return 0;
     }
     case WM_SIZE:
@@ -1066,20 +1076,17 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 ? std::wstring(L"重命名磁贴…")
                 : (L"重命名磁贴（当前：" + alias + L"）…");
             AppendMenuW(m, MF_STRING, IDM_TILE_RENAME, renameText.c_str());
-            AppendMenuW(m, MF_STRING, IDM_TILE_REMOVE, L"移除磁贴（退出此学生）");
+            AppendMenuW(m, MF_STRING, IDM_TILE_DISCONNECT, L"断开连接（客户端退出，不拉黑）");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         }
-        AppendMenuW(m, MF_STRING, IDM_TILE_PURGE_OFFLINE, L"清除全部离线磁贴");
         SetForegroundWindow(h);
         int cmd = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
                                  pt.x, pt.y, 0, h, nullptr);
         DestroyMenu(m);
         if (cmd == IDM_TILE_RENAME && !hitIp.empty())
             RenameTileDialog(h, hitIp);
-        else if (cmd == IDM_TILE_REMOVE && !hitIp.empty())
-            RemoveStudentTile(hitIp, true);
-        else if (cmd == IDM_TILE_PURGE_OFFLINE)
-            PurgeOfflineTiles();
+        else if (cmd == IDM_TILE_DISCONNECT && !hitIp.empty())
+            DisconnectStudent(hitIp);
         return 0;
     }
     case WM_COMMAND: {
@@ -1094,6 +1101,10 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (id == IDC_BTN_DEPLOY) {
             // 与 CIM2 的「入侵主机」一致：打开投递窗口，填学号即可，无需先选学生
             OpenDeployWindow();
+        } else if (id == IDC_BTN_REFRESH) {
+            // 断开所有已连接客户端，然后重新往 224.50.50.42 群发一次
+            Log("「更新列表」：断开全部客户端并重新群发一次…");
+            std::thread(RefreshStudentList).detach();
         } else if (id == IDC_BTN_ROOM) {
             OpenRoomWindow();
         } else if (id == IDC_BTN_PRANK) {

@@ -109,12 +109,14 @@ void FlushRoomUi() {
     }
     // 身份标签
     if (g_roomIdLabel) {
-        std::wstring id;
+        std::wstring id, real;
         {
             std::lock_guard<std::mutex> lk(g_roomMyMu);
             id = g_roomMyName;
+            real = g_roomMyRealName;
         }
-        SetWindowTextW(g_roomIdLabel, (L"我的名字: " + id).c_str());
+        SetWindowTextW(g_roomIdLabel,
+            (L"我的名字: " + id + (id == real ? L"" : L"（以他人身份发言）")).c_str());
     }
 }
 
@@ -142,20 +144,20 @@ static void JoinRoomIp(const std::string& ip) {
     BroadcastRoom(1, L"", name + L" 加入了聊天室", ip);
 }
 
-static void InviteSelectedToRoom() {
+// 只邀请「主界面当前选中」的学生；没选人时不再退化成“全机房都加入”——
+// 那正是旧版聊天室把所有人都拉进来的原因。
+static int InviteSelectedToRoom() {
     std::vector<std::string> ips = SelectedIps();
-    if (ips.empty()) {
-        std::lock_guard<std::mutex> lk(g_clientMu);
-        for (auto& kv : g_clients) ips.push_back(kv.first);
-    }
+    if (ips.empty()) return 0;
     int n = 0;
     for (auto& ip : ips) {
         if (FindConn(ip)) { JoinRoomIp(ip); ++n; }
     }
     if (n == 0)
-        Log("聊天室：当前没有已上线的客户端可加入。");
+        Log("聊天室：选中的学生都不在线，没能邀请到人。");
     else
-        LogW(L"聊天室：已邀请 " + std::to_wstring(n) + L" 人加入。");
+        LogW(L"聊天室：已邀请选中的 " + std::to_wstring(n) + L" 人加入。");
+    return n;
 }
 
 // 收到学生的聊天室消息（MSG_ROOM_MSG 结构化 / MSG_CHAT 旧协议）
@@ -240,6 +242,10 @@ static void RoomShowContextMenu(HWND h, int index) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, IDM_RM_MUTE, m.muted ? L"禁言（已禁言）" : L"禁言");
     AppendMenuW(menu, MF_STRING, IDM_RM_UNMUTE, m.muted ? L"解除禁言" : L"解除禁言（未禁言）");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    std::wstring speakAs = L"以「" + m.name + L"」的名字发言";
+    AppendMenuW(menu, MF_STRING, IDM_RM_SPEAK_AS, speakAs.c_str());
+    AppendMenuW(menu, MF_STRING, IDM_RM_RESTORE_NAME, L"恢复本名");
 
     POINT pt{};
     GetCursorPos(&pt);
@@ -250,6 +256,22 @@ static void RoomShowContextMenu(HWND h, int index) {
         RoomSetMuted(index, true);
     } else if (cmd == IDM_RM_UNMUTE) {
         RoomSetMuted(index, false);
+    } else if (cmd == IDM_RM_SPEAK_AS) {
+        {
+            std::lock_guard<std::mutex> lk(g_roomMyMu);
+            g_roomMyName = m.name;
+        }
+        AppendRoomLine(L"※ 现在以「" + m.name + L"」的名字发言");
+        if (g_roomWnd) PostMessageW(g_roomWnd, WM_APP_ROOM, 1, 0);
+    } else if (cmd == IDM_RM_RESTORE_NAME) {
+        std::wstring real;
+        {
+            std::lock_guard<std::mutex> lk(g_roomMyMu);
+            g_roomMyName = g_roomMyRealName;
+            real = g_roomMyName;
+        }
+        AppendRoomLine(L"※ 已恢复本名「" + real + L"」");
+        if (g_roomWnd) PostMessageW(g_roomWnd, WM_APP_ROOM, 1, 0);
     }
 }
 
@@ -285,10 +307,9 @@ static void LayoutRoom(HWND h) {
     int topH = Dp(32);
     int inH = Dp(32);
 
-    MoveWindow(GetDlgItem(h, IDC_ROOM_INVITE), pad, pad, Dp(110), topH, TRUE);
-    MoveWindow(GetDlgItem(h, IDC_ROOM_RENAME), pad + Dp(118), pad, Dp(110), topH, TRUE);
-    MoveWindow(GetDlgItem(h, IDC_ROOM_ID), pad + Dp(236), pad + Dp(6),
-               rc.right - pad * 2 - Dp(236) - Dp(78), Dp(22), TRUE);
+    MoveWindow(GetDlgItem(h, IDC_ROOM_RENAME), pad, pad, Dp(110), topH, TRUE);
+    MoveWindow(GetDlgItem(h, IDC_ROOM_ID), pad + Dp(118), pad + Dp(6),
+               rc.right - pad * 2 - Dp(118) - Dp(78), Dp(22), TRUE);
     MoveWindow(GetDlgItem(h, IDC_ROOM_CLOSE), rc.right - pad - Dp(70), pad,
                Dp(70), topH, TRUE);
 
@@ -310,7 +331,6 @@ LRESULT CALLBACK RoomProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE: {
         if (g_antiCapture) SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
         static const struct { int id; const wchar_t* t; int style; } tops[] = {
-            {IDC_ROOM_INVITE, L"邀请选中", BS_PUSHBUTTON},
             {IDC_ROOM_RENAME, L"改名", BS_PUSHBUTTON},
             {IDC_ROOM_CLOSE, L"关闭", BS_PUSHBUTTON},
         };
@@ -371,8 +391,6 @@ LRESULT CALLBACK RoomProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         int id = LOWORD(wp);
         if (id == IDC_ROOM_SEND) {
             SendRoomText();
-        } else if (id == IDC_ROOM_INVITE) {
-            InviteSelectedToRoom();
         } else if (id == IDC_ROOM_RENAME) {
             std::wstring out;
             std::wstring cur;
@@ -383,7 +401,8 @@ LRESULT CALLBACK RoomProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (PromptTextEx(h, L"我的名字", L"输入聊天室里显示的名字：", cur, out) &&
                 !TrimW(out).empty()) {
                 std::lock_guard<std::mutex> lk(g_roomMyMu);
-                g_roomMyName = TrimW(out);
+                g_roomMyRealName = TrimW(out);
+                g_roomMyName = g_roomMyRealName;
                 AppendRoomLine(L"※ 我改名为「" + g_roomMyName + L"」");
                 BroadcastRoom(1, L"", L"老师改名为「" + g_roomMyName + L"」", std::string());
             }
@@ -412,9 +431,16 @@ LRESULT CALLBACK RoomProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 void OpenRoomWindow() {
+    std::vector<std::string> sel = SelectedIps();
     if (g_roomWnd) {
         SetForegroundWindow(g_roomWnd);
-        InviteSelectedToRoom();
+        if (!sel.empty()) InviteSelectedToRoom();   // 再次点按钮：只补拉新选中的
+        return;
+    }
+    if (sel.empty()) {
+        MessageBoxW(g_main, L"请先在主界面点选要进聊天室的学生（单击磁贴即可选中）。\n\n"
+                            L"聊天室只对选中的学生开放，不会把全班都拉进来。",
+                    L"IceFloe - 聊天室", MB_OK | MB_ICONINFORMATION);
         return;
     }
     g_roomWnd = CreateWindowExW(0, L"IceFloeRoom", L"IceFloe - 聊天室",
@@ -425,7 +451,7 @@ void OpenRoomWindow() {
     SetForegroundWindow(g_roomWnd);
     AppendRoomLine(L"※ 本聊天室由 IceFloe 提供 · 作者 Cheat_seal（2026届高一（14）班）");
     FlushRoomUi();
-    // 打开就是一个大聊天室：选中的所有人一起加进去
+    // 只有主界面选中的学生进入聊天室
     InviteSelectedToRoom();
     FlushRoomUi();
 }

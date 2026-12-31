@@ -76,18 +76,126 @@ static bool PatchConfigBytes(const std::string& src, const std::string& ip,
 // 投递用 HTTP 服务（常驻）
 //  - 程序启动即监听，从 8000 起逐个尝试可用端口（8000..8099），全部被占才退回系统随机端口；
 //  - 运行期间一直开着，多次投递 / 多台学生机同时下载互不影响；
-//  - 每个连接单独线程处理，完整读取请求头后再回文件，支持 GET / HEAD。
+//  - 每个连接单独线程处理，完整读取请求头后再回文件，支持 GET / HEAD；
+//  - 下载完成由服务端判定：响应体全部发出后 shutdown(SD_SEND)，对端（curl）收完
+//    并关闭连接（recv 返回 0）才算完成；完成那一刻立即向该学生机单播一次运行命令。
+//    没有“发完盲等 Sleep(2000)”，也没有重复连发。
 // ---------------------------------------------------------------------------
 static std::mutex g_httpFileMu;
 static std::string g_httpFile;
 static std::string g_clientImage;      // 内嵌客户端原始镜像（按 Host 动态写回连 IP）
 static std::atomic<uint16_t> g_httpPort{0};
-static std::atomic<int> g_httpHits{0};
 static std::atomic<bool> g_httpRunning{false};
-// 成功取到客户端文件的对端 IP：服务端据此精确发"运行"命令，
-// 下载一完成就立即运行，避免盲等造成的上线延迟。
-static std::mutex g_downloadedMu;
-static std::set<std::string> g_downloadedIps;
+
+// 已下发、等待学生机来下载的客户端文件名登记：
+//   key   = 远程文件名（C:/Users/Public/<name>），同时作为下载 URL 的 ?n= 参数
+//   value = 该次投递的目标 IP 与已下发运行指令的对端集合：
+//             - 单播投递：runIp = 登记的目标 IP，下载完成即取走登记；
+//             - 组播投递：runIp = 空串，同一个文件名会被全班同时下载，因此登记不能
+//               在“第一台下载完成”时删除；完成判定后按 HTTP 对端 IP 逐台各发一次
+//               运行指令（ran 记录已发过的对端，重复下载不会重发），条目保留到
+//               TTL 过期或被下一轮投递替换。
+// 未完成的按 TTL 回收（只做登记表清理）。
+struct PendingDownload {
+    std::string runIp;
+    std::set<std::string> ran;   // 组播：已下发过运行指令的 HTTP 对端 IP
+    ULONGLONG stamp = 0;
+};
+static std::mutex g_pendingMu;
+static std::map<std::string, PendingDownload> g_pendingDl;
+static const ULONGLONG kPendingTtlMs = 10 * 60 * 1000;
+
+static void PrunePendingLocked(ULONGLONG now) {
+    for (auto it = g_pendingDl.begin(); it != g_pendingDl.end();) {
+        if (now - it->second.stamp > kPendingTtlMs) it = g_pendingDl.erase(it);
+        else ++it;
+    }
+}
+static bool RegisterPending(const std::string& name, const std::string& runIp) {
+    std::lock_guard<std::mutex> lk(g_pendingMu);
+    ULONGLONG now = GetTickCount64();
+    PrunePendingLocked(now);
+    if (g_pendingDl.count(name)) return false;
+    // 同一目标（单播按 IP / 组播共用一档）重复投递时撤掉旧登记：
+    // 旧 URL 立即失效，后一条下载命令覆盖前一条，不会出现两轮下载和两次运行。
+    for (auto it = g_pendingDl.begin(); it != g_pendingDl.end();) {
+        bool sameScope = runIp.empty() ? it->second.runIp.empty()
+                                       : (it->second.runIp == runIp);
+        if (sameScope) it = g_pendingDl.erase(it);
+        else ++it;
+    }
+    g_pendingDl[name] = PendingDownload{ runIp, {}, now };
+    return true;
+}
+static bool LookupPending(const std::string& name) {
+    std::lock_guard<std::mutex> lk(g_pendingMu);
+    ULONGLONG now = GetTickCount64();
+    PrunePendingLocked(now);
+    return g_pendingDl.count(name) != 0;
+}
+// 下载完成后的运行目标认领（服务端确认对端收完并关闭连接后调用）：
+//  - 单播条目：取走登记并返回登记的目标 IP（只发一次）；
+//  - 组播条目：登记保留（同班其它学生还要下载），每个对端 IP 只认领一次，
+//    返回该对端 IP；已发过的对端重复下载返回空串（不再重发运行指令）。
+static std::string ClaimRunTarget(const std::string& name, const std::string& peerIp) {
+    std::lock_guard<std::mutex> lk(g_pendingMu);
+    PrunePendingLocked(GetTickCount64());
+    auto it = g_pendingDl.find(name);
+    if (it == g_pendingDl.end()) return std::string();
+    if (!it->second.runIp.empty()) {
+        std::string ip = it->second.runIp;
+        g_pendingDl.erase(it);
+        return ip;
+    }
+    if (!IsValidIPv4(peerIp)) return std::string();
+    if (!it->second.ran.insert(peerIp).second) return std::string();
+    return peerIp;
+}
+
+// 远程文件名保持短：i + 4 位十六进制 + .exe（9 字符），缩短 curl 命令行，
+// 给极域 COMD 的 160 宽字符参数槽留足余量（碰撞由 RegisterPending 检测后重试）。
+static std::string MakeRemoteName() {
+    static std::atomic<unsigned> seq{0};
+    unsigned v = (unsigned)(((GetTickCount64() >> 4) ^ ((ULONGLONG)GetCurrentProcessId() << 8) ^
+                             ((ULONGLONG)++seq * 0x9E3779B9u)) & 0xFFFFu);
+    char buf[16];
+    wsprintfA(buf, "i%04x", v);
+    return std::string(buf) + ".exe";
+}
+static std::wstring RemotePathOf(const std::string& name) {
+    // 必须是反斜杠：该字符串会进入 curl -o 与极域 CreateProcess 命令行
+    return L"C:\\Users\\Public\\" + Utf8ToWide(name);
+}
+// 为一次投递登记一个唯一的远程文件名，并把运行目标（单播 IP；组播传空串）绑定到它。
+static std::string AllocPendingName(const std::string& runIp) {
+    for (int i = 0; i < 32; ++i) {
+        std::string name = MakeRemoteName();
+        if (RegisterPending(name, runIp)) return name;
+    }
+    return std::string();
+}
+
+// 请求行：GET /c?n=<name> HTTP/1.1 —— 只接受本次投递生成的 "i<4位十六进制>.exe"
+static std::string ParseDownloadName(const std::string& req) {
+    size_t sp = req.find(' ');
+    if (sp == std::string::npos) return std::string();
+    size_t e = req.find(' ', sp + 1);
+    if (e == std::string::npos) e = req.size();
+    std::string target = req.substr(sp + 1, e - sp - 1);
+    // 只认 /c?n=...（不接受 /config、/c/xxx 之类前缀巧合）
+    if (target.compare(0, 5, "/c?n=") != 0) return std::string();
+    std::string name = target.substr(5);
+    size_t amp = name.find('&');
+    if (amp != std::string::npos) name = name.substr(0, amp);
+    if (name.size() != 9 || name[0] != 'i' || name.compare(5, 4, ".exe") != 0)
+        return std::string();
+    for (size_t i = 1; i < 5; ++i) {
+        char c = name[i];
+        bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!hex) return std::string();
+    }
+    return name;
+}
 
 static bool HttpSendAll(SOCKET s, const std::string& data) {
     size_t off = 0;
@@ -100,6 +208,10 @@ static bool HttpSendAll(SOCKET s, const std::string& data) {
 }
 
 static void HandleHttpClient(SOCKET c, const std::string& peerIp) {
+    // 读请求头设置超时：只建连不发数据的连接不能永久占住处理线程
+    DWORD rto = 5000;
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rto, sizeof(rto));
+
     std::string req;
     char buf[1024];
     for (int i = 0; i < 16 && req.find("\r\n\r\n") == std::string::npos; ++i) {
@@ -107,7 +219,18 @@ static void HandleHttpClient(SOCKET c, const std::string& peerIp) {
         if (n <= 0) break;
         req.append(buf, (size_t)n);
     }
-    bool headOnly = req.compare(0, 4, "HEAD") == 0;
+    bool headOnly = req.compare(0, 5, "HEAD ") == 0;
+    bool isGet = req.compare(0, 4, "GET ") == 0;
+
+    // 只服务本次投递登记过的文件名；带错名字/没登记过的请求一律 404
+    // （HEAD 也支持：只回头不回体，不触发完成判定）
+    std::string dlName = (isGet || headOnly) ? ParseDownloadName(req) : std::string();
+    if (dlName.empty() || !LookupPending(dlName)) {
+        HttpSendAll(c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n"
+                       "Connection: close\r\n\r\n");
+        closesocket(c);
+        return;
+    }
 
     // 从 Host 头解析学生实际访问的本机 IP：多网卡（物理 + VMnet1/VMnet8）下，
     // 客户端必须回连「它下载时用的那块网卡」，否则会出现下载成功却不上线。
@@ -121,8 +244,8 @@ static void HandleHttpClient(SOCKET c, const std::string& peerIp) {
             size_t a = line.find_first_not_of(" \t");
             if (a != std::string::npos) {
                 std::string hv = line.substr(a);
-                size_t c = hv.rfind(':');
-                if (c != std::string::npos) hv = hv.substr(0, c);
+                size_t colon = hv.rfind(':');
+                if (colon != std::string::npos) hv = hv.substr(0, colon);
                 if (IsValidIPv4(hv)) { hostIp = hv; break; }
             }
             p = e;
@@ -162,16 +285,61 @@ static void HandleHttpClient(SOCKET c, const std::string& peerIp) {
                        "Content-Type: application/octet-stream\r\n"
                        "Content-Length: " + std::to_string(body.size()) + "\r\n"
                        "Connection: close\r\n\r\n";
-    if (HttpSendAll(c, resp) && (headOnly || HttpSendAll(c, body))) {
-        g_httpHits.fetch_add(1);
-        if (!headOnly && !peerIp.empty()) {
-            std::lock_guard<std::mutex> lk(g_downloadedMu);
-            g_downloadedIps.insert(peerIp);
-        }
+    if (!HttpSendAll(c, resp) || (headOnly || !HttpSendAll(c, body))) {
+        closesocket(c);
+        return;
     }
-    Sleep(50);
+    if (headOnly) { shutdown(c, SD_SEND); closesocket(c); return; }
+
+    // 下载完成判定（服务端侧，不看固定时长）：
+    // 响应完整发出后 shutdown(SD_SEND)，学生机上的 curl 收完全部字节并写盘后会关闭连接，
+    // 服务端 recv 返回 0 即“下载完成”；收到 RST/错误或 10 秒内不关闭都判定未完成，
+    // 不下发运行指令（curl --retry 2 仍可重试，登记条目保留到重试成功或 TTL 过期）。
     shutdown(c, SD_SEND);
+    bool complete = false;
+    ULONGLONG t0 = GetTickCount64();
+    while (GetTickCount64() - t0 < 10000) {
+        fd_set rd;
+        FD_ZERO(&rd);
+        FD_SET(c, &rd);
+        timeval tv{0, 100 * 1000};
+        int r = select(0, &rd, nullptr, nullptr, &tv);
+        if (r < 0) break;
+        if (r == 0) continue;
+        char tmp[64];
+        int n = recv(c, tmp, sizeof(tmp), 0);
+        if (n == 0) { complete = true; break; }   // 对端正常关闭 = 已收完文件
+        if (n < 0) break;                          // RST / 错误：不算完成
+    }
     closesocket(c);
+
+    if (!complete) {
+        LogW(L"[投递] " + Utf8ToWide(dlName) + L" 响应已发出但未等到 " + Utf8ToWide(peerIp) +
+             L" 正常关闭连接，判定下载未完成，不下发运行指令");
+        return;
+    }
+
+    // 单播用登记的目标 IP；组播取 HTTP 对端 IP（同一网段/教室局域网里对端就是下载这台学生机）。
+    // 两种都在服务端确认下载完成（对端收完并关闭连接）之后才下发运行命令。
+    // 组播是同一个文件名被全班同时下载：不能在第一台完成时删掉登记，否则慢一步开始
+    // 下载的学生会拿到 404（客户端 exe 根本落不了盘，任务管理器里看不到进程）；
+    // 每台各自完成时按对端 IP 各发一次，已发过的对端不重发。
+    std::string runIp = ClaimRunTarget(dlName, peerIp);
+    if (runIp.empty()) {
+        LogW(L"[投递] " + Utf8ToWide(dlName) + L" 下载完成（HTTP 对端 " + Utf8ToWide(peerIp) +
+             L"），但登记已失效或该对端已下发过运行指令，跳过");
+        return;
+    }
+    if (!IsValidIPv4(runIp)) {
+        LogW(L"[投递] " + Utf8ToWide(dlName) + L" 下载完成，但运行目标 IP 无效（HTTP 对端 " +
+             Utf8ToWide(peerIp) + L"），不下发运行指令");
+        return;
+    }
+    std::string runPkt = BuildRun(RemotePathOf(dlName), L"/restart");
+    SendComd(runIp, runPkt);   // 单播一次；学生机客户端启动后自行连回并上线
+    LogW(L"[投递] " + Utf8ToWide(dlName) + L" 下载完成（HTTP 对端 " + Utf8ToWide(peerIp) +
+         L"，目标 " + Utf8ToWide(runIp) + L"），已单播运行指令");
+
 }
 
 static void HttpServerThread() {
@@ -180,14 +348,18 @@ static void HttpServerThread() {
     for (int port = 8000; port < 8100; ++port) {
         SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == INVALID_SOCKET) break;
-        BOOL yes = TRUE;
-        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char*)&yes, sizeof(yes));
+        // Windows 上 SO_REUSEADDR 允许两个进程同时绑同一端口（连接归属不确定），
+        // 会和 CIM2 / 旧版实例抢 8000 端口且静默成功。这里必须用独占绑定。
+#ifdef SO_EXCLUSIVEADDRUSE
+        BOOL excl = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char*)&excl, sizeof(excl));
+#endif
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = INADDR_ANY;
         a.sin_port = htons((u_short)port);
         if (bind(s, (sockaddr*)&a, sizeof(a)) == SOCKET_ERROR ||
-            listen(s, 16) == SOCKET_ERROR) {
+            listen(s, SOMAXCONN) == SOCKET_ERROR) {
             closesocket(s);
             continue;
         }
@@ -220,6 +392,8 @@ static void HttpServerThread() {
         return;
     }
     g_httpPort.store(chosen);
+    if (chosen != 8000)
+        Log("端口 8000 已被占用，投递 HTTP 服务已自动改用端口 " + std::to_string(chosen));
     Log("投递 HTTP 服务已就绪：http://" + GetLocalIPv4() + ":" +
         std::to_string(chosen) + "/c  （请允许本程序通过防火墙）");
 
@@ -279,303 +453,87 @@ bool PrepareClientFile() {
     return true;
 }
 
-// 对一批 IP 投递客户端。autoMode = 自动扫描上线触发；手动投递传 false。
-// 自动与手动共用一套去重 / 冷却逻辑，二者不会冲突。
-void DeployBatch(std::vector<std::string> ips, bool autoMode) {
-    std::vector<std::string> targets;
-    {
-        std::lock_guard<std::mutex> lk(g_depMu);
-        for (auto& ip : ips) {
-            if (g_depInFlight.count(ip)) {
-                if (!autoMode)
-                    Log("跳过 " + ip + "：该学生正在投递中。");
-                continue;
-            }
-            g_depInFlight.insert(ip);
-            targets.push_back(ip);
-        }
-    }
-    if (targets.empty()) return;
-
-    if (!PrepareClientFile()) {
-        std::lock_guard<std::mutex> lk(g_depMu);
-        for (auto& ip : targets) g_depInFlight.erase(ip);
-        return;
-    }
-    EnsureHttpServer();
-    for (int i = 0; i < 100 && g_httpPort.load() == 0; ++i) Sleep(20);
-    uint16_t hp0 = g_httpPort.load();
-    if (hp0 == 0) {
-        Log("投递失败：本地临时 HTTP 服务启动失败。");
-        std::lock_guard<std::mutex> lk(g_depMu);
-        for (auto& ip : targets) g_depInFlight.erase(ip);
-        return;
-    }
-    Sleep(120);
-
-    uint16_t hp = g_httpPort.load();
-    LogW((autoMode ? L"[自动投递] " : L"[投递] ") +
-         Utf8ToWide("http://" + GetLocalIPv4() + ":" + std::to_string(hp) + "/c") +
-         L"  目标 " + std::to_wstring(targets.size()) + L" 台");
-
-    // 每个目标按其路由出口生成本机下载地址（VMware 多网卡必须逐目标判定），
-    // 下载命令同时单播 + 全网卡组播下发（实测学生端对组播最敏感）。
-    // 运行命令在 HTTP 确认下载完成后才发，避免"下载未完成就运行"。
-    std::map<std::string, std::string> remoteOf;   // ip -> 目标 exe 路径
-    std::map<std::string, std::string> urlOf;      // ip -> 该学生可达的下载地址
-    std::set<std::string> started;                // 已发过运行命令的 IP
-
-    for (auto& ip : targets) {
-        if (FindConn(ip)) continue;  // 已经上线，无需再投
-        std::string local = PickLocalIpForTarget(ip);
-        std::string url = "http://" + local + ":" + std::to_string(hp) + "/c";
-        urlOf[ip] = url;
-        char tag[16] = {0};
-        std::snprintf(tag, sizeof(tag), "%02x%02x",
-                      (unsigned)(GetTickCount() & 0xFF),
-                      (unsigned)(std::hash<std::string>()(ip) & 0xFF));
-        std::string remote = std::string("C:\\Users\\Public\\i") + tag + ".exe";
-        remoteOf[ip] = remote;
-        std::wstring dlArgs = L"-s -S -L --retry 2 --retry-delay 1 --create-dirs -o \"" +
-                              Utf8ToWide(remote) + L"\" \"" + Utf8ToWide(url) + L"\"";
-        std::string dlPkt = BuildRun(L"curl.exe", dlArgs);
-        SendComd(ip, dlPkt);
-        SendComdMulticast(dlPkt);
-        Sleep(120);
-        SendComd(ip, dlPkt);   // 重发 1（UDP 冗余）
-        SendComdMulticast(dlPkt);
-        Sleep(120);
-        SendComd(ip, dlPkt);   // 重发 2
-        Sleep(60);
-    }
-
-    // 轮询：谁下载完成就立刻让它运行；超过 6 秒仍未下载的补发下载命令。
-    DWORD startTick = GetTickCount();
-    for (int i = 0; i < 400; ++i) {
-        // 1) 已下载完成的 IP -> 立即发运行命令（每个 IP 只发一次）
-        std::vector<std::string> downloaded;
-        {
-            std::lock_guard<std::mutex> lk(g_downloadedMu);
-            for (auto& ip : targets)
-                if (g_downloadedIps.count(ip) && remoteOf.count(ip) && !started.count(ip))
-                    downloaded.push_back(ip);
-        }
-        for (auto& ip : downloaded) {
-            if (FindConn(ip)) continue;
-            // 自动投递不强杀已有客户端（避免重连风暴），手动投递允许 /restart 升级旧版
-            std::string runPkt = BuildRun(Utf8ToWide(remoteOf[ip]),
-                                          autoMode ? L"" : L"/restart");
-            for (int k = 0; k < 3; ++k) {
-                SendComd(ip, runPkt);
-                if (k == 0) SendComdMulticast(runPkt);  // 组播兜底对抗单播被过滤
-                Sleep(120);
-            }
-            started.insert(ip);
-            LogW(L"[投递] " + Utf8ToWide(ip) + L" 已下载，下发运行命令（含重发）");
-        }
-
-        // 2) 6 秒后仍未下载的 IP，每 4 秒补发一轮下载命令（UDP 丢包兜底）
-        if (GetTickCount() - startTick > 6000 && ((i % 40) == 0)) {
-            std::vector<std::string> pending;
-            {
-                std::lock_guard<std::mutex> lk(g_downloadedMu);
-                for (auto& ip : targets)
-                    if (!g_downloadedIps.count(ip) && !FindConn(ip) && remoteOf.count(ip))
-                        pending.push_back(ip);
-            }
-            if (!pending.empty()) {
-                LogW(L"[投递] 补发下载指令给 " + std::to_wstring(pending.size()) + L" 台未响应的主机");
-                for (auto& ip : pending) {
-                    std::wstring dlArgs = L"-s -S -L --retry 2 --retry-delay 1 --create-dirs -o \"" +
-                                          Utf8ToWide(remoteOf[ip]) + L"\" \"" +
-                                          Utf8ToWide(urlOf.count(ip) ? urlOf[ip] :
-                                                     ("http://" + PickLocalIpForTarget(ip) + ":" +
-                                                      std::to_string(hp) + "/c")) + L"\"";
-                    std::string pkt = BuildRun(L"curl.exe", dlArgs);
-                    SendComd(ip, pkt);
-                    SendComdMulticast(pkt);
-                }
-            }
-        }
-
-        bool any = false;
-        {
-            std::lock_guard<std::mutex> lk(g_depMu);
-            for (auto& ip : targets)
-                if (g_depInFlight.count(ip)) any = true;
-        }
-        if (!any) break;   // 全部上线后 RegisterClient 会清除在投状态
-        Sleep(100);
-    }
-    {
-        std::lock_guard<std::mutex> lk(g_depMu);
-        for (auto& ip : targets) g_depInFlight.erase(ip);
-    }
-}
-
-// 自动扫描上线：新学生出现 / 周期巡检时调用。
-// 已在线、已在投、60 秒内试过的直接跳过。
-void MaybeAutoDeploy(const std::string& ip) {
-    if (!g_autoDeploy.load()) return;
-    if (FindConn(ip)) return;
-    DWORD now = GetTickCount();
-    {
-        std::lock_guard<std::mutex> lk(g_depMu);
-        if (g_depInFlight.count(ip)) return;
-        auto it = g_depAttempt.find(ip);
-        if (it != g_depAttempt.end() && now - it->second < 60000) return;
-        g_depAttempt[ip] = now;
-    }
-    LogW(L"[自动上线] " + Utf8ToWide(ip) + L" 未运行客户端，自动投递…");
-    std::thread(DeployBatch, std::vector<std::string>{ip}, true).detach();
-}
-
-// 旧版客户端升级：下载统一路径的新客户端并带 /restart 运行，
-// 让经 VMware NAT 上报、缺少「本机IP」的旧实例 graceful 退出，新版以真实 IP 上线。
-void UpgradeLegacyClient(const std::string& realIp) {
-    if (!g_autoDeploy.load() || !IsValidIPv4(realIp)) return;
-    if (!PrepareClientFile()) return;
-    EnsureHttpServer();
-    for (int i = 0; i < 100 && g_httpPort.load() == 0; ++i) Sleep(20);
-    uint16_t hp = g_httpPort.load();
-    if (hp == 0) return;
-    std::string url = "http://" + PickLocalIpForTarget(realIp) + ":" +
-                      std::to_string(hp) + "/c";
-    std::wstring remote = L"C:\\Users\\Public\\iFloeUp.exe";
-    std::wstring dlArgs = L"-s -S -L --create-dirs -o \"" + remote +
-                          L"\" \"" + Utf8ToWide(url) + L"\"";
-    std::string dlPkt = BuildRun(L"curl.exe", dlArgs);
-    for (int k = 0; k < 2; ++k) {
-        SendComd(realIp, dlPkt);
-        SendComdMulticast(dlPkt);
-        Sleep(150);
-    }
-    Sleep(1200);
-    std::string runPkt = BuildRun(remote, L"/restart");
-    for (int k = 0; k < 2; ++k) {
-        SendComd(realIp, runPkt);
-        SendComdMulticast(runPkt);
-        Sleep(150);
-    }
-    Log("[主动发现] 已向 " + realIp + " 下发旧版客户端升级（/restart）");
-}
-
-// 一键投递：向极域命令组播频道（224.50.50.42:4988）群发上线指令。
-// 这是极域固定订阅的组播 IP，网内所有学生端都会收到。
-// 默认 curl 直连：下载命令连发 3 次（UDP 冗余），延时 1.5 秒再发运行命令，
-// 让 curl 有时间完成下载，避免"下载未完成就运行"。
-void MulticastDeployShot() {
-    if (!g_autoDeploy.load()) return;
-    if (!PrepareClientFile()) {
-        Log("一键投递失败：内嵌客户端准备失败（详见上方日志）。");
-        return;
-    }
-    EnsureHttpServer();
-    for (int i = 0; i < 100 && g_httpPort.load() == 0; ++i) Sleep(20);
-    uint16_t hp = g_httpPort.load();
-    if (hp == 0) {
-        Log("一键投递失败：本地临时 HTTP 服务启动失败。");
-        return;
-    }
-    Sleep(120);
-    if (g_sockComd.load() == INVALID_SOCKET) {
-        Log("一键投递失败：命令 socket 未就绪。");
-        return;
-    }
-    // 只对学生实际所在/极域组播活跃的网卡生成下载地址；
-    // 每块网卡写入不同的远程文件名，避免多个 curl 互相覆盖导致回连 IP 错乱。
-    std::vector<std::string> nics;
-    auto addNic = [&](const std::string& ip) {
-        if (IsValidIPv4(ip) &&
-            std::find(nics.begin(), nics.end(), ip) == nics.end())
-            nics.push_back(ip);
-    };
-    std::set<std::string> localNics;
-    for (auto& n : EnumLocalIPv4()) localNics.insert(n.ip);
-    // 已发现学生所在网卡优先：只给这些网卡生成 URL，避免无关网卡的下载地址
-    // 把客户端回连配置改成学生不可达的 IP。跳过被 NAT 误记为网关 IP 的旧条目。
-    {
-        std::lock_guard<std::mutex> lk(g_stuMu);
-        for (auto& kv : g_students) {
-            std::string net = kv.second.realIp.empty() ? kv.first : kv.second.realIp;
-            if (kv.second.jyOnline && IsValidIPv4(net) && !localNics.count(net))
-                addNic(PickLocalIpForTarget(net));
-        }
-    }
-    if (nics.empty()) {
-        for (auto& ip : JyMulticastNicIps()) addNic(ip);
-        addNic(AutoSelectClassroomNic());
-    }
-    if (nics.empty()) nics.push_back(GetLocalIPv4());
-    while (nics.size() > 3) nics.pop_back();
-
-    int totalSent = 0;
-    std::string urls;
-    std::vector<std::wstring> remotes;
-    for (auto& local : nics) {
-        std::string url = "http://" + local + ":" + std::to_string(hp) + "/c";
-        urls += (urls.empty() ? "" : "  ") + url;
-        std::string tag = local;
-        for (char& ch : tag) if (ch == '.') ch = '_';
-        std::wstring remote = L"C:\\Users\\Public\\i" +
-                              Utf8ToWide(tag) + L"F.exe";
-        remotes.push_back(remote);
-        std::wstring dlArgs = L"-s -S -L --retry 2 --retry-delay 1 --create-dirs -o \"" +
-                              remote + L"\" \"" + Utf8ToWide(url) + L"\"";
-        std::string dlPkt = BuildRun(L"curl.exe", dlArgs);
-        for (int k = 0; k < 2; ++k) {
-            totalSent += SendComdMulticast(dlPkt);
-            Sleep(100);
-        }
-    }
-    Sleep(1200);   // 等 curl 下载落盘，再发运行命令
-    for (auto& remote : remotes) {
-        std::string runPkt = BuildRun(remote, L"/restart");
-        for (int k = 0; k < 2; ++k) {
-            totalSent += SendComdMulticast(runPkt);
-            Sleep(120);
-        }
-    }
-    // 对已确认下载完成的 IP 精确单播补发运行命令（客户端有单实例保护）
-    std::set<std::string> alreadyRun;
-    for (auto& remote : remotes) {
-        std::string runPkt = BuildRun(remote, L"/restart");
-        for (int i = 0; i < 20; ++i) {
-            std::vector<std::string> done;
-            {
-                std::lock_guard<std::mutex> lk(g_downloadedMu);
-                for (auto& ip : g_downloadedIps)
-                    if (!alreadyRun.count(ip)) done.push_back(ip);
-            }
-            for (auto& ip : done) {
-                alreadyRun.insert(ip);
-                for (int k = 0; k < 2; ++k) SendComd(ip, runPkt);
-            }
-            if (alreadyRun.size() >= 2 && i > 2) break;
-            Sleep(100);
-        }
-    }
-    LogW(std::wstring(totalSent > 0 ? L"[一键投递] 已经 " : L"[一键投递] 发送失败，") +
-         std::to_wstring(nics.size()) + L" 块网卡向组播 224.50.50.42:" +
-         std::to_wstring(JY_PORT) + L" 群发上线指令（共 " + std::to_wstring(totalSent) +
-         L" 次），下载地址 " + Utf8ToWide(urls) +
-         L"；已确认下载 " + std::to_wstring(alreadyRun.size()) + L" 台");
-}
-
-// 周期巡检线程：兜底重试自动上线
-void SweepThread() {
-    while (true) {
-        for (int i = 0; i < 50 && g_jyRun.load(); ++i) Sleep(100);
-        if (!g_jyRun.load()) break;
-
-        std::vector<std::string> needDeploy;
-        {
-            std::lock_guard<std::mutex> lk(g_stuMu);
-            for (auto& kv : g_students)
-                if (kv.second.jyOnline && !kv.second.conn) needDeploy.push_back(kv.first);
-        }
-        for (auto& ip : needDeploy) MaybeAutoDeploy(ip);
-    }
-}
-
 // ---------------------------------------------------------------------------
+// 投递（三条路径，逻辑保持最简，且全部是“事件驱动”，没有盲等/重复连发兜底）
+//   启动      -> MulticastDeployShot() 往 224.50.50.42 群发一次下载指令
+//   手动投递  -> DeployBatch(ips)      对指定 IP 各单播一次下载指令
+//   更新列表  -> RefreshStudentList()  断开全部客户端并等服务端确认其退出，再群发一次
+//   运行指令  -> HTTP 服务端判定“下载完成”后单播一次（HandleHttpClient 内触发）
+// 每个目标、每条命令只发一次：命令走 UDP，到达即执行，丢了就是没通，不做重复发包。
+// ---------------------------------------------------------------------------
+static std::atomic<bool> g_deployBusy{false};
+
+static bool WaitHttpReady() {
+    if (!PrepareClientFile()) { Log("投递失败：内嵌客户端准备失败。"); return false; }
+    EnsureHttpServer();
+    for (int i = 0; i < 200 && g_httpPort.load() == 0; ++i) Sleep(20);
+    if (g_httpPort.load() == 0) { Log("投递失败：本地 HTTP 服务未启动。"); return false; }
+    return true;
+}
+
+// 下载命令（单播 / 组播共用同一形态）：直接启动 curl.exe，不经过 cmd，也不带 && start。
+// 运行命令一律由服务端在确认下载完成后单播下发（见 HandleHttpClient）。
+// 极域 COMD 参数槽硬上限 160 宽字符（FixedW(..., 320) 字节），这里超长就放弃本次投递。
+static std::string BuildDlPkt(const std::string& url, const std::wstring& remote) {
+    std::wstring args = L"-fsS -L --retry 2 --retry-delay 1 --create-dirs -o \"" +
+                        remote + L"\" \"" + Utf8ToWide(url) + L"\"";
+    if (args.size() >= 159) return std::string();
+    return BuildRun(L"curl.exe", args);
+}
+
+// 手动投递到指定 IP：每台只发一次下载命令。调用返回仅代表“下载指令已发出”，
+// 真正的完成确认与运行命令由 HTTP 服务端在下载完成那一刻完成。
+void DeployBatch(std::vector<std::string> ips) {
+    if (ips.empty()) return;
+    if (g_deployBusy.exchange(true)) { Log("上一次投递还没结束，请稍候再试。"); return; }
+    if (WaitHttpReady()) {
+        std::string local = GetLocalIPv4();
+        int ok = 0;
+        for (auto& ip : ips) {
+            std::string name = AllocPendingName(ip);
+            if (name.empty()) { Log("投递失败：无法分配唯一的客户端文件名。"); continue; }
+            std::string url = "http://" + local + ":" + std::to_string(g_httpPort.load()) +
+                              "/c?n=" + name;
+            std::string pkt = BuildDlPkt(url, RemotePathOf(name));
+            if (pkt.empty()) { Log("投递失败：下载命令超出极域参数长度上限。"); continue; }
+            SendComd(ip, pkt);
+            ++ok;
+        }
+        LogW(L"[投递] 已向 " + std::to_wstring(ok) + L"/" + std::to_wstring(ips.size()) +
+             L" 台学生单播下载指令（下载地址 http://" + Utf8ToWide(local) + L":" +
+             std::to_wstring(g_httpPort.load()) + L"/c）；服务端检测到下载完成后会立刻下发运行指令");
+    }
+    g_deployBusy.store(false);
+}
+
+// 向 224.50.50.42 组播群发一次下载指令；哪个学生机下载完成，服务端就单播给哪个。
+// 调用者负责持有 g_deployBusy。
+static void ShotOnce() {
+    if (!WaitHttpReady()) return;
+    if (g_sockComd.load() == INVALID_SOCKET) { Log("一键投递失败：命令 socket 未就绪。"); return; }
+    std::string name = AllocPendingName(std::string());
+    if (name.empty()) { Log("一键投递失败：无法分配唯一的客户端文件名。"); return; }
+    std::string url = "http://" + GetLocalIPv4() + ":" + std::to_string(g_httpPort.load()) +
+                      "/c?n=" + name;
+    std::string pkt = BuildDlPkt(url, RemotePathOf(name));
+    if (pkt.empty()) { Log("一键投递失败：组播下载命令超出极域参数长度上限。"); return; }
+    int sent = SendComdMulticast(pkt);
+    LogW(std::wstring(sent > 0 ? L"[一键投递] 已向组播 224.50.50.42:" : L"[一键投递] 发送失败（组播）224.50.50.42:") +
+         std::to_wstring(JY_PORT) + L" 群发一次（1 个包，远程文件名 " + Utf8ToWide(name) +
+         L"）；服务端确认下载完成后单播运行指令。下载地址 " + Utf8ToWide(url));
+}
+
+void MulticastDeployShot() {
+    if (g_deployBusy.exchange(true)) { Log("上一次投递还没结束，请稍候再试。"); return; }
+    ShotOnce();
+    g_deployBusy.store(false);
+}
+
+// 「更新列表」：断开所有已连接的客户端并等服务端确认它们退出（事件驱动，非固定 Sleep），
+// 然后重新往 224.50.50.42 群发一次下载指令。
+void RefreshStudentList() {
+    if (g_deployBusy.exchange(true)) { Log("上一次投递还没结束，请稍候再试。"); return; }
+    DisconnectAllClients();
+    ShotOnce();
+    g_deployBusy.store(false);
+}

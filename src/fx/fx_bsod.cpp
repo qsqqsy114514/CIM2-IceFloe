@@ -1,13 +1,28 @@
 // ============================================================================
-//  fx_bsod.cpp - 逼真假蓝屏（纯 GDI 自适应绘制 + 假二维码 + 收集进度动画）
+//  fx_bsod.cpp - Windows 10 蓝屏还原（纯 GDI 自适应绘制 + 假二维码 + 收集进度）
 //  Copyright (c) 2026 Cheat_seal（2026届高一（14）班学生）· MIT License
 //
-//  彻底取代旧版拉伸 BSOD.png：所有文字/二维码/进度条按虚拟屏幕尺寸自适应
-//  排版，任意分辨率（1280x720 / 1920x1080 / 4K）都不会变形或错位。
+//  按 Windows 10 中文版蓝屏版面 1:1 绘制：
+//    蓝底 RGB(0,120,215)、大号 ":("、主/副提示、动态 "N% 完成"、
+//    左下角二维码 + 停止代码/支持信息；所有元素按屏幕高度自适应缩放。
+//  停止代码默认 YOU ARE HACKED（由调用方传入）。
+//
+//  [2026-12-20 抗闪烁]
+//  旧实现 WM_TIMER 每 100ms 就 InvalidateRect(全窗口,FALSE) → WM_PAINT 直接往屏幕
+//  DC 上 FillRect 整屏 + 800 次小矩形画二维码 + 反复 DrawText，刷新时肉眼可见
+//  “先刷蓝底再画字”的闪动。
+//  现改三层：
+//    1) 静态层（蓝底、":("、提示语、假二维码、网址、停止代码）只在初次/改尺寸时
+//       画一次到 staticDC 的位图；
+//    2) 每帧只需 static 位图 → frameDC（BitBlt）→ 再画动态百分比 → BitBlt 到窗口；
+//    3) 定时器只在百分比真正变化时让百分比那一行矩形失效（局部刷新），
+//       屏幕其余区域根本不再重绘，因此完全不闪。
 // ============================================================================
 #include "fx_api.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <functional>
 #include <string>
@@ -71,13 +86,12 @@ static void DrawFakeQr(HDC dc, int x, int y, int size, unsigned seed) {
     if (cell < 2) return;
     int ox = x + (size - cell * (n + quiet * 2)) / 2;
     int oy = y + (size - cell * (n + quiet * 2)) / 2;
-    RECT card{ox - cell, oy - cell,
-              ox + cell * (n + quiet * 2) + cell,
-              oy + cell * (n + quiet * 2) + cell};
+    int side = cell * (n + quiet * 2);
+    RECT card{ox, oy, ox + side, oy + side};
     HBRUSH white = CreateSolidBrush(RGB(255, 255, 255));
     FillRect(dc, &card, white);
     DeleteObject(white);
-    HBRUSH black = CreateSolidBrush(RGB(10, 10, 12));
+    HBRUSH black = CreateSolidBrush(RGB(0, 0, 0));
     for (int r = 0; r < n; ++r) {
         for (int c = 0; c < n; ++c) {
             if (!QrDark(r, c, n, seed)) continue;
@@ -99,136 +113,176 @@ struct BsodState {
     std::function<bool()> shouldStop;
     unsigned qrSeed = 0;
     int lastPct = -1;
+
+    // 双缓冲 + 静态层缓存
+    HDC frameDC = nullptr;      // 帧缓冲 DC（选中 frameBmp）
+    HBITMAP frameBmp = nullptr;
+    HGDIOBJ oldFrame = nullptr;
+    HDC staticDC = nullptr;     // 静态层 DC（选中 staticBmp）
+    HBITMAP staticBmp = nullptr;
+    HGDIOBJ oldStatic = nullptr;
+    int bw = 0, bh = 0;         // 缓冲尺寸（客户区像素）
+    RECT pctRc{};               // 动态百分比文字区域
+    int pctFontPx = 22;
 };
 
-static HFONT BsodFont(int heightPx, bool bold = false, bool mono = false) {
-    return CreateFontW(-heightPx, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL,
+static HFONT BsodFont(int heightPx, const wchar_t* face, int weight = FW_NORMAL) {
+    return CreateFontW(-heightPx, 0, 0, 0, weight,
                        FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                       CLEARTYPE_QUALITY,
-                       (mono ? FIXED_PITCH : DEFAULT_PITCH) |
-                       (mono ? FF_MODERN : FF_DONTCARE),
-                       mono ? L"Consolas" : L"Microsoft YaHei");
+                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
 }
 
-static void BsodPaint(HWND h, HDC dc, BsodState* st) {
-    RECT rc{};
-    GetClientRect(h, &rc);
-    int w = rc.right, hgt = rc.bottom;
-    if (w < 320 || hgt < 240) return;
-
-    // 自适应缩放：保证 720p ~ 4K 下布局一致
-    double scale = (w / 1280.0 < hgt / 720.0) ? (w / 1280.0) : (hgt / 720.0);
-    if (scale < 0.65) scale = 0.65;
-    if (scale > 2.2) scale = 2.2;
-    auto S = [scale](int v) { return (int)(v * scale + 0.5); };
-
-    HBRUSH bg = CreateSolidBrush(RGB(0, 0, 170));
-    FillRect(dc, &rc, bg);
-    DeleteObject(bg);
-    SetBkMode(dc, TRANSPARENT);
-    COLORREF kWhite = RGB(245, 247, 255);
-    COLORREF kSoft  = RGB(195, 210, 255);
-
-    int padX = S(72), padY = S(56);
-    int colW = w - padX * 2;
-
-    // ":(" 表情
-    HFONT fFace = BsodFont(S(112), false);
-    HFONT fTitle = BsodFont(S(32), false);
-    HFONT fBody  = BsodFont(S(20), false);
-    HFONT fMono  = BsodFont(S(18), false, true);
-    HFONT fSmall = BsodFont(S(16), false);
-
-    SetTextColor(dc, kWhite);
-    RECT rFace{padX, padY, padX + S(180), padY + S(140)};
-    HGDIOBJ old = SelectObject(dc, fFace);
-    DrawTextW(dc, L":(", -1, &rFace, DT_LEFT | DT_TOP | DT_SINGLELINE);
-
-    int y = padY + S(150);
-    SelectObject(dc, fTitle);
-    RECT r1{padX, y, padX + colW, y + S(52)};
-    DrawTextW(dc, L"你的电脑遇到问题，需要重新启动。", -1, &r1,
-              DT_LEFT | DT_TOP | DT_SINGLELINE);
-    y += S(48);
-    SelectObject(dc, fBody);
-    RECT r2{padX, y, padX + colW, y + S(36)};
-    DrawTextW(dc, L"我们只收集某些错误信息，然后为你重新启动。", -1, &r2,
-              DT_LEFT | DT_TOP | DT_SINGLELINE);
-    y += S(46);
-
-    int pct = st->durMs > 0
-        ? (int)(((long long)(GetTickCount() - st->born) * 100) / (st->durMs * 75 / 100))
-        : 100;
+static int BsodPercent(const BsodState* st) {
+    // 收集进度：在总时长的前 75% 内从 0 涨到 100，之后停在 100%
+    if (st->durMs <= 0) return 100;
+    long long span = (long long)st->durMs * 75 / 100;
+    if (span < 1) span = 1;
+    long long el = (long long)(GetTickCount() - st->born);
+    int pct = (int)(el * 100 / span);
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
+    return pct;
+}
 
-    if (pct < 100) {
-        RECT r3{padX, y, padX + colW, y + S(90)};
-        DrawTextW(dc, L"如果你想了解更多信息，可以在线查阅此错误代码：", -1, &r3,
-                  DT_LEFT | DT_TOP | DT_WORDBREAK);
-        y += S(42);
-        std::wstring code = st->code.empty()
-            ? L"DRIVER_IRQL_NOT_LESS_OR_EQUAL (0x000000D1)" : st->code;
-        SelectObject(dc, fMono);
-        RECT r4{padX, y, padX + colW, y + S(34)};
-        DrawTextW(dc, code.c_str(), -1, &r4, DT_LEFT | DT_TOP | DT_SINGLELINE);
-        y += S(52);
-    } else {
-        SelectObject(dc, fBody);
-        RECT r5{padX, y, padX + colW, y + S(34)};
-        DrawTextW(dc, L"正在收集错误信息，即将自动重新启动…", -1, &r5,
-                  DT_LEFT | DT_TOP | DT_SINGLELINE);
-        y += S(52);
-    }
+// 静态层：只画不随进度变化的所有元素（背景、大表情、提示语、二维码、停止代码…）
+static void BsodPaintStatic(HDC dc, int w, int hgt, BsodState* st) {
+    RECT rc{0, 0, w, hgt};
+    HBRUSH bg = CreateSolidBrush(RGB(0, 120, 215));
+    FillRect(dc, &rc, bg);
+    DeleteObject(bg);
+    // 不透明背景 + 蓝底：内存位图上 ClearType 才能正常抗锯齿（透明模式会退回灰度）
+    SetBkMode(dc, OPAQUE);
+    SetBkColor(dc, RGB(0, 120, 215));
+    SetTextColor(dc, RGB(255, 255, 255));
 
-    // 假二维码 + 说明（放在底部右侧，绝不覆盖正文）
-    int qrSize = S(168);
-    int qrY = hgt - padY - qrSize - S(26);
-    if (qrY > y + S(20)) {
-        int qrX = w - padX - qrSize;
-        DrawFakeQr(dc, qrX, qrY, qrSize, st->qrSeed);
-        SelectObject(dc, fSmall);
-        SetTextColor(dc, kSoft);
-        RECT rq{qrX - S(20), qrY - S(26), qrX + qrSize + S(60), qrY - S(2)};
-        DrawTextW(dc, L"扫描二维码获取恢复说明", -1, &rq,
-                  DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-        RECT ru{padX, qrY + S(16), qrX - S(24), qrY + S(80)};
-        DrawTextW(dc, L"https://aka.ms/win-recovery\r\n"
-                      L"更多详细信息请访问 Windows 恢复门户",
-                  -1, &ru, DT_LEFT | DT_TOP | DT_WORDBREAK);
-        SetTextColor(dc, kWhite);
-    }
+    // 以 1080p 为基准，按屏幕高度等比缩放
+    double s = hgt / 1080.0;
+    if (s < 0.5) s = 0.5;
+    auto S = [s](double v) { return (int)(v * s + 0.5); };
 
-    // 底部收集进度条 + 提示
-    int barY = hgt - padY - S(26);
-    int barW = qrSize;
-    int barX = w - padX - barW;
-    RECT br{barX, barY, barX + barW, barY + S(14)};
-    HBRUSH frame = CreateSolidBrush(kSoft);
-    FrameRect(dc, &br, frame);
-    RECT fill{br.left + 2, br.top + 2,
-              br.left + 2 + (br.right - br.left - 4) * pct / 100,
-              br.bottom - 2};
-    HBRUSH fb = CreateSolidBrush(kWhite);
-    FillRect(dc, &fill, fb);
-    DeleteObject(fb);
-    DeleteObject(frame);
+    int left = (int)(w * 0.125);
+    int maxLeft = S(248);
+    if (left > maxLeft) left = maxLeft;
+    int colW = w - left - left;
+    if (colW < S(640)) colW = w - left * 2;
 
-    wchar_t pbuf[96];
-    swprintf(pbuf, 96, L"正在收集错误信息  %d%%   按任意键尝试重新启动", pct);
+    HFONT fFace  = BsodFont(S(124), L"Segoe UI Light");
+    HFONT fTitle = BsodFont(S(37), L"Microsoft YaHei UI");
+    HFONT fBody  = BsodFont(S(22), L"Microsoft YaHei UI");
+    HFONT fSmall = BsodFont(S(18), L"Microsoft YaHei UI");
+
+    int y = S(112);
+    HGDIOBJ old = SelectObject(dc, fFace);
+    RECT rFace{left, y, left + S(420), y + S(150)};
+    DrawTextW(dc, L":(", -1, &rFace, DT_LEFT | DT_TOP | DT_SINGLELINE);
+    y += S(188);
+
+    SelectObject(dc, fTitle);
+    RECT rTitle{left, y, left + colW, y + S(56)};
+    DrawTextW(dc, L"你的设备遇到问题，需要重新启动。", -1, &rTitle,
+              DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+    y += S(74);
+
+    SelectObject(dc, fBody);
+    RECT rBody{left, y, left + colW, y + S(36)};
+    DrawTextW(dc, L"我们只收集某些错误信息，然后为你重新启动。", -1, &rBody,
+              DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+    y += S(56);
+
+    // 百分比这一行留给动态层逐帧绘制，记录区域供 Timer 局部失效
+    st->pctRc = RECT{left, y, left + colW, y + S(36)};
+    st->pctFontPx = std::max(8, S(22));
+
+    // 下半部分：二维码 + 恢复链接 + 支持信息 + 停止代码
+    int qrSide = S(158);
+    int qrX = left;
+    int qrY = S(566);
+    if (qrY + qrSide > hgt - S(40)) qrY = hgt - S(40) - qrSide;
+    DrawFakeQr(dc, qrX, qrY, qrSide, st->qrSeed);
+
+    int tx = qrX + qrSide + S(46);
+    int tw = w - tx - S(80);
+    if (tw < S(360)) tw = w - tx - S(20);
+
     SelectObject(dc, fSmall);
-    SetTextColor(dc, kSoft);
-    RECT rp{padX, barY - S(8), barX - S(20), barY + S(22)};
-    DrawTextW(dc, pbuf, -1, &rp, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    SetTextColor(dc, kWhite);
+    RECT rUrl{tx, qrY + S(8), tx + tw, qrY + S(80)};
+    DrawTextW(dc, L"有关此问题的详细信息和可能的解决方法，请访问 "
+                  L"https://www.windows.com/stopcode",
+              -1, &rUrl, DT_LEFT | DT_TOP | DT_WORDBREAK);
+
+    RECT rSup{tx, qrY + S(82), tx + tw, qrY + S(112)};
+    DrawTextW(dc, L"如果致电支持人员，请向他们提供以下信息：", -1, &rSup,
+              DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    std::wstring code = st->code.empty() ? std::wstring(L"YOU ARE HACKED") : st->code;
+    std::wstring stopLine = L"停止代码: " + code;
+    RECT rCode{tx, qrY + S(116), tx + tw, qrY + S(148)};
+    DrawTextW(dc, stopLine.c_str(), -1, &rCode,
+              DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SelectObject(dc, old);
     DeleteObject(fFace);
     DeleteObject(fTitle);
     DeleteObject(fBody);
-    DeleteObject(fMono);
     DeleteObject(fSmall);
+}
+
+// 动态层：在帧缓冲上把百分比文字画到对应矩形（不透明蓝底先擦掉旧字）
+static void BsodDrawPercent(BsodState* st) {
+    if (!st->frameDC || st->pctRc.right <= st->pctRc.left) return;
+    HDC dc = st->frameDC;
+    HFONT f = BsodFont(st->pctFontPx, L"Microsoft YaHei UI");
+    HGDIOBJ old = SelectObject(dc, f);
+    SetBkMode(dc, OPAQUE);
+    SetBkColor(dc, RGB(0, 120, 215));
+    SetTextColor(dc, RGB(255, 255, 255));
+    wchar_t pbuf[64];
+    std::swprintf(pbuf, 64, L"%d%% 完成", BsodPercent(st));
+    RECT r = st->pctRc;
+    DrawTextW(dc, pbuf, -1, &r, DT_LEFT | DT_TOP | DT_SINGLELINE);
+    SelectObject(dc, old);
+    DeleteObject(f);
+}
+
+static void FreeBsodBuffers(BsodState* st) {
+    if (!st) return;
+    if (st->frameDC) {
+        if (st->oldFrame) SelectObject(st->frameDC, st->oldFrame);
+        DeleteDC(st->frameDC);
+        st->frameDC = nullptr;
+        st->oldFrame = nullptr;
+    }
+    if (st->frameBmp) { DeleteObject(st->frameBmp); st->frameBmp = nullptr; }
+    if (st->staticDC) {
+        if (st->oldStatic) SelectObject(st->staticDC, st->oldStatic);
+        DeleteDC(st->staticDC);
+        st->staticDC = nullptr;
+        st->oldStatic = nullptr;
+    }
+    if (st->staticBmp) { DeleteObject(st->staticBmp); st->staticBmp = nullptr; }
+    st->bw = st->bh = 0;
+    st->pctRc = RECT{};
+}
+
+static void EnsureBsodBuffers(BsodState* st, HDC ref, int w, int h) {
+    if (st->frameDC && st->staticDC && st->bw == w && st->bh == h) return;
+    FreeBsodBuffers(st);
+    if (w <= 0 || h <= 0) return;
+
+    st->staticDC = CreateCompatibleDC(ref);
+    st->staticBmp = CreateCompatibleBitmap(ref, w, h);
+    if (!st->staticDC || !st->staticBmp) { FreeBsodBuffers(st); return; }
+    st->oldStatic = SelectObject(st->staticDC, st->staticBmp);
+    BsodPaintStatic(st->staticDC, w, h, st);
+
+    st->frameDC = CreateCompatibleDC(ref);
+    st->frameBmp = CreateCompatibleBitmap(ref, w, h);
+    if (!st->frameDC || !st->frameBmp) { FreeBsodBuffers(st); return; }
+    st->oldFrame = SelectObject(st->frameDC, st->frameBmp);
+
+    st->bw = w;
+    st->bh = h;
 }
 
 static LRESULT CALLBACK BsodProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -238,27 +292,58 @@ static LRESULT CALLBACK BsodProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         st = reinterpret_cast<BsodState*>(
             reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
         SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)st);
-        SetTimer(h, 1, 120, nullptr);
+        SetTimer(h, 1, 100, nullptr);
         return 0;
     }
     case WM_ERASEBKGND:
         return 1;
+    case WM_SIZE:
+        if (st) {
+            FreeBsodBuffers(st);
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(h, &ps);
-        if (st) BsodPaint(h, dc, st);
+        if (st) {
+            RECT rc{};
+            GetClientRect(h, &rc);
+            int w = rc.right, hh = rc.bottom;
+            EnsureBsodBuffers(st, dc, w, hh);
+            if (st->frameDC && st->staticDC && w > 0 && hh > 0) {
+                // 帧 = 静态层 + 动态百分比（全部在内存位图完成）
+                BitBlt(st->frameDC, 0, 0, w, hh, st->staticDC, 0, 0, SRCCOPY);
+                BsodDrawPercent(st);
+                // 一次性把需要刷新的部分贴到屏幕（Timer 只失效百分比行 → 只贴那一行）
+                int x0 = std::max<int>(ps.rcPaint.left, 0);
+                int y0 = std::max<int>(ps.rcPaint.top, 0);
+                int x1 = std::min<int>(ps.rcPaint.right, w);
+                int y1 = std::min<int>(ps.rcPaint.bottom, hh);
+                if (x1 > x0 && y1 > y0)
+                    BitBlt(dc, x0, y0, x1 - x0, y1 - y0,
+                           st->frameDC, x0, y0, SRCCOPY);
+            } else {
+                // 兜底：极小窗口/显存不足时直接画静态层
+                BsodPaintStatic(dc, w, hh, st);
+            }
+        }
         EndPaint(h, &ps);
         return 0;
     }
     case WM_TIMER: {
-        int pct = st->durMs > 0
-            ? (int)(((long long)(GetTickCount() - st->born) * 100) /
-                    (st->durMs * 75 / 100)) : 100;
-        if (pct > 100) pct = 100;
+        if (!st) return 0;
+        int pct = BsodPercent(st);
         if (pct != st->lastPct) {
             st->lastPct = pct;
-            st->qrSeed ^= 0x9E3779B9u;  // 二维码随进度轻微变化，更像活着
-            InvalidateRect(h, nullptr, FALSE);
+            // 只让百分比那一行失效（静态层与二维码完全不重绘）
+            if (st->pctRc.right > st->pctRc.left) {
+                RECT r = st->pctRc;
+                InflateRect(&r, 2, 2);
+                InvalidateRect(h, &r, FALSE);
+            } else {
+                InvalidateRect(h, nullptr, FALSE);
+            }
         }
         if ((st->shouldStop && st->shouldStop()) || g_bsodStop.load() ||
             GetTickCount() - st->born >= (DWORD)st->durMs) {
@@ -270,7 +355,7 @@ static LRESULT CALLBACK BsodProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SYSKEYDOWN:
     case WM_LBUTTONDOWN:
     case WM_RBUTTONDOWN:
-        // 吞掉按键，不真的重启；只响应取消标志与超时
+        // 吞掉输入，不响应；只由取消标志/超时退出
         return 0;
     case WM_SETCURSOR:
         SetCursor(nullptr);
@@ -281,6 +366,7 @@ static LRESULT CALLBACK BsodProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NCDESTROY:
         KillTimer(h, 1);
         if (g_bsodHwnd.load() == h) g_bsodHwnd.store(nullptr);
+        FreeBsodBuffers(st);
         delete st;
         return 0;
     default:
@@ -306,7 +392,7 @@ static void BsodThread(int durationMs, std::wstring code,
     st->durMs = durationMs > 0 ? durationMs : 10000;
     st->code = std::move(code);
     st->shouldStop = std::move(shouldStop);
-    st->qrSeed = (unsigned)GetTickCount64() ^ 0x5A3C91F7u;
+    st->qrSeed = 0x5A3C91F7u;   // 固定种子 → 固定二维码，和真蓝屏一样不闪变
 
     int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
     int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -318,9 +404,9 @@ static void BsodThread(int durationMs, std::wstring code,
                                 nullptr, nullptr, GetModuleHandleW(nullptr), st);
     if (!hWnd) { delete st; return; }
     g_bsodHwnd.store(hWnd);
-    SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-    InvalidateRect(hWnd, nullptr, TRUE);
+    SetWindowPos(hWnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+    SetForegroundWindow(hWnd);
+    InvalidateRect(hWnd, nullptr, FALSE);
 
     MSG m;
     while (IsWindow(hWnd) && GetMessageW(&m, nullptr, 0, 0) > 0) {
