@@ -169,7 +169,7 @@ void RefreshClientList() {
 
 bool RequireClient(const std::shared_ptr<ClientConn>& c) {
     if (!c || !c->alive.load()) {
-        MessageBoxW(g_main, L"请先在左侧列表中选择一个在线的客户端。", L"提示",
+        TopMostMessageBox(g_main, L"请先在左侧列表中选择一个在线的客户端。", L"提示",
                     MB_ICONINFORMATION);
         return false;
     }
@@ -882,7 +882,7 @@ LRESULT CALLBACK ChatProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(wp) == IDC_CHAT_RENAME) {
             auto c = GetClient(g_chatClient);
             if (!c) {
-                MessageBoxW(h, L"目标客户端已断开。", L"提示", MB_ICONINFORMATION);
+                TopMostMessageBox(h, L"目标客户端已断开。", L"提示", MB_ICONINFORMATION);
                 return 0;
             }
             std::string ip = c->ip;

@@ -61,12 +61,12 @@ static void FileDownloadIndex(int idx, bool openAfter = false,
     if (idx < 0 || idx >= (int)g_fileEntries.size()) return;
     const FileEntry& e = g_fileEntries[(size_t)idx];
     if (e.dir) {
-        MessageBoxW(g_fileWnd, L"请选择文件而不是文件夹。", L"提示", MB_ICONINFORMATION);
+        TopMostMessageBox(g_fileWnd, L"请选择文件而不是文件夹。", L"提示", MB_ICONINFORMATION);
         return;
     }
     auto c = GetClient(g_fileClient);
     if (!c || !c->alive.load()) {
-        MessageBoxW(g_fileWnd, L"客户端未连接。", L"提示", MB_ICONINFORMATION);
+        TopMostMessageBox(g_fileWnd, L"客户端未连接。", L"提示", MB_ICONINFORMATION);
         return;
     }
 
@@ -101,7 +101,7 @@ static void FileDownloadIndex(int idx, bool openAfter = false,
 static void FileUpload() {
     auto c = GetClient(g_fileClient);
     if (!c || !c->alive.load()) {
-        MessageBoxW(g_fileWnd, L"客户端未连接。", L"提示", MB_ICONINFORMATION);
+        TopMostMessageBox(g_fileWnd, L"客户端未连接。", L"提示", MB_ICONINFORMATION);
         return;
     }
 
@@ -217,7 +217,7 @@ bool PromptTextEx(HWND owner, const wchar_t* title, const wchar_t* label,
 static void SendFileOp(uint8_t op, const std::string& payload, const char* logText) {
     auto c = GetClient(g_fileClient);
     if (!c || !c->alive.load()) {
-        MessageBoxW(g_fileWnd, L"客户端未连接。", L"提示", MB_ICONINFORMATION);
+        TopMostMessageBox(g_fileWnd, L"客户端未连接。", L"提示", MB_ICONINFORMATION);
         return;
     }
     std::string data;
@@ -244,7 +244,7 @@ static void FileRenameIndex(int idx) {
                     Utf8ToWide(e.name), name))
         return;
     if (!ValidName(name)) {
-        MessageBoxW(g_fileWnd, L"名称不能包含 \\ / : * ? \" < > |",
+        TopMostMessageBox(g_fileWnd, L"名称不能包含 \\ / : * ? \" < > |",
                     L"提示", MB_ICONWARNING);
         return;
     }
@@ -261,7 +261,7 @@ static void FileDeleteIndex(int idx) {
     const FileEntry& e = g_fileEntries[(size_t)idx];
     std::wstring tip = L"确定把“" + Utf8ToWide(e.name) +
                        L"”删除到回收站吗？";
-    if (MessageBoxW(g_fileWnd, tip.c_str(), L"确认删除",
+    if (TopMostMessageBox(g_fileWnd, tip.c_str(), L"确认删除",
                     MB_YESNO | MB_ICONQUESTION) != IDYES)
         return;
     SendFileOp(FOP_DELETE, JoinPath(g_filePath, e.name), "正在删除...");
@@ -287,7 +287,7 @@ static void FileNewFolder() {
                     L"新建文件夹", name))
         return;
     if (!ValidName(name)) {
-        MessageBoxW(g_fileWnd, L"名称不能包含 \\ / : * ? \" < > |",
+        TopMostMessageBox(g_fileWnd, L"名称不能包含 \\ / : * ? \" < > |",
                     L"提示", MB_ICONWARNING);
         return;
     }
@@ -495,7 +495,7 @@ LRESULT CALLBACK FileProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_FILE_DOWNLOAD: {
             int idx = FileSelectedIndex();
             if (idx < 0)
-                MessageBoxW(h, L"请先在列表中选择要下载的文件。", L"提示", MB_ICONINFORMATION);
+                TopMostMessageBox(h, L"请先在列表中选择要下载的文件。", L"提示", MB_ICONINFORMATION);
             else
                 FileDownloadIndex(idx);
             return 0;

@@ -488,12 +488,12 @@ static void FileDownloadIndex(int idx, bool openAfter = false,
     if (idx < 0 || idx >= (int)g_fileEntries.size()) return;
     const FileEntry& e = g_fileEntries[(size_t)idx];
     if (e.dir) {
-        MessageBoxW(g_fileWnd, L"请选择文件而不是文件夹。", L"提示", MB_ICONINFORMATION);
+        TopMostMessageBox(g_fileWnd, L"请选择文件而不是文件夹。", L"提示", MB_ICONINFORMATION);
         return;
     }
     auto c = g_fileConn;
     if (!c || !c->alive.load()) {
-        MessageBoxW(g_fileWnd, L"目标客户端未连接。", L"提示", MB_ICONINFORMATION);
+        TopMostMessageBox(g_fileWnd, L"目标客户端未连接。", L"提示", MB_ICONINFORMATION);
         return;
     }
 
@@ -567,7 +567,7 @@ static void UploadFileProc(std::shared_ptr<ClientConn> c, std::string localPath,
 static void FileUpload() {
     auto c = g_fileConn;
     if (!c || !c->alive.load()) {
-        MessageBoxW(g_fileWnd, L"目标客户端未连接。", L"提示", MB_ICONINFORMATION);
+        TopMostMessageBox(g_fileWnd, L"目标客户端未连接。", L"提示", MB_ICONINFORMATION);
         return;
     }
 
@@ -589,7 +589,7 @@ static void FileUpload() {
 static void SendFileOp(uint8_t op, const std::string& payload, const char* logText) {
     auto c = g_fileConn;
     if (!c || !c->alive.load()) {
-        MessageBoxW(g_fileWnd, L"目标客户端未连接。", L"提示", MB_ICONINFORMATION);
+        TopMostMessageBox(g_fileWnd, L"目标客户端未连接。", L"提示", MB_ICONINFORMATION);
         return;
     }
     std::string data;
@@ -614,7 +614,7 @@ static void FileRenameIndex(int idx) {
                       Utf8ToWide(e.name), name))
         return;
     if (!ValidName(name)) {
-        MessageBoxW(g_fileWnd, L"名称不能包含 \\ / : * ? \" < > |",
+        TopMostMessageBox(g_fileWnd, L"名称不能包含 \\ / : * ? \" < > |",
                     L"提示", MB_ICONWARNING);
         return;
     }
@@ -630,7 +630,7 @@ static void FileDeleteIndex(int idx) {
     if (idx < 0 || idx >= (int)g_fileEntries.size()) return;
     const FileEntry& e = g_fileEntries[(size_t)idx];
     std::wstring tip = L"确定把“" + Utf8ToWide(e.name) + L"”删除到回收站吗？";
-    if (MessageBoxW(g_fileWnd, tip.c_str(), L"确认删除",
+    if (TopMostMessageBox(g_fileWnd, tip.c_str(), L"确认删除",
                     MB_YESNO | MB_ICONQUESTION) != IDYES)
         return;
     SendFileOp(FOP_DELETE, JoinPath(g_filePath, e.name), "正在删除...");
@@ -655,7 +655,7 @@ static void FileNewFolder() {
     if (!PromptTextEx(g_fileWnd, L"新建文件夹", L"文件夹名称：", L"新建文件夹", name))
         return;
     if (!ValidName(name)) {
-        MessageBoxW(g_fileWnd, L"名称不能包含 \\ / : * ? \" < > |",
+        TopMostMessageBox(g_fileWnd, L"名称不能包含 \\ / : * ? \" < > |",
                     L"提示", MB_ICONWARNING);
         return;
     }
@@ -913,7 +913,7 @@ LRESULT CALLBACK FileProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_FILE_DOWNLOAD: {
             int idx = FileSelectedIndex();
             if (idx < 0)
-                MessageBoxW(h, L"请先在列表中选择要下载的文件。", L"提示", MB_ICONINFORMATION);
+                TopMostMessageBox(h, L"请先在列表中选择要下载的文件。", L"提示", MB_ICONINFORMATION);
             else
                 FileDownloadIndex(idx);
             return 0;
@@ -1004,7 +1004,7 @@ void OpenFileWindow() {
         if (c) { first = c; firstIp = ip; break; }
     }
     if (!first) {
-        MessageBoxW(g_main, L"请先选中一台已上线的学生（磁贴右上有绿点）。",
+        TopMostMessageBox(g_main, L"请先选中一台已上线的学生（磁贴右上有绿点）。",
                     L"提示", MB_ICONINFORMATION | MB_TOPMOST);
         return;
     }
@@ -1103,14 +1103,14 @@ static bool GetProcSelection(DWORD& pid, std::wstring& name) {
 static void SendProcOp(uint8_t op) {
     auto c = g_procConn;
     if (!c || !c->alive.load()) {
-        MessageBoxW(g_procWnd, L"目标客户端已断开。", L"提示", MB_ICONWARNING);
+        TopMostMessageBox(g_procWnd, L"目标客户端已断开。", L"提示", MB_ICONWARNING);
         return;
     }
     DWORD pid = 0;
     std::wstring name;
     if (op != PROC_LOOP_STOP) {
         if (!GetProcSelection(pid, name)) {
-            MessageBoxW(g_procWnd, L"请先在列表中选择一个进程。", L"提示", MB_ICONINFORMATION);
+            TopMostMessageBox(g_procWnd, L"请先在列表中选择一个进程。", L"提示", MB_ICONINFORMATION);
             return;
         }
     }
@@ -1269,7 +1269,7 @@ void OpenProcWindow() {
         for (auto& ip : SelectedIps())
             if (FindConn(ip)) { any = true; break; }
         if (!any) {
-            MessageBoxW(g_main, L"请先选中一台已上线的学生（磁贴右上有绿点）。",
+            TopMostMessageBox(g_main, L"请先选中一台已上线的学生（磁贴右上有绿点）。",
                         L"提示", MB_ICONINFORMATION | MB_TOPMOST);
             return;
         }
@@ -1325,7 +1325,7 @@ static std::vector<std::shared_ptr<ClientConn>> SelectedConns() {
 static void SendPrankKind(int kind) {
     auto conns = SelectedConns();
     if (conns.empty()) {
-        MessageBoxW(g_prankWnd, L"当前选中的学生里没有已上线的客户端。\n请先“投递客户端”。",
+        TopMostMessageBox(g_prankWnd, L"当前选中的学生里没有已上线的客户端。\n请先“投递客户端”。",
                     L"提示", MB_ICONWARNING | MB_TOPMOST);
         return;
     }
@@ -1350,7 +1350,7 @@ static void SendPrankKind(int kind) {
     for (auto& c : conns)
         if (c->Send(MSG_PRANK, payload.data(), payload.size())) ++n;
     if (n == 0) {
-        MessageBoxW(g_prankWnd, L"发送失败：连接已断开。", L"提示", MB_ICONWARNING);
+        TopMostMessageBox(g_prankWnd, L"发送失败：连接已断开。", L"提示", MB_ICONWARNING);
         return;
     }
     LogW(L"[恶搞] 已对 " + std::to_wstring(n) + L" 台执行: " + kPrankNames[kind - 1]);
@@ -1359,7 +1359,7 @@ static void SendPrankKind(int kind) {
 static void SendEscapeAction(int action, const wchar_t* label) {
     auto conns = SelectedConns();
     if (conns.empty()) {
-        MessageBoxW(g_escWnd, L"当前选中的学生里没有已上线的客户端。\n请先“投递客户端”。",
+        TopMostMessageBox(g_escWnd, L"当前选中的学生里没有已上线的客户端。\n请先“投递客户端”。",
                     L"提示", MB_ICONWARNING | MB_TOPMOST);
         return;
     }

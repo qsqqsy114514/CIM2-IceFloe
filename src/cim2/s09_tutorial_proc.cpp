@@ -829,14 +829,14 @@ static bool GetProcSelection(DWORD& pid, std::wstring& name) {
 static void SendProcOp(uint8_t op) {
     auto c = GetClient(g_procClient);
     if (!c || !c->alive.load()) {
-        MessageBoxW(g_procWnd, L"目标客户端已断开。", L"提示", MB_ICONWARNING);
+        TopMostMessageBox(g_procWnd, L"目标客户端已断开。", L"提示", MB_ICONWARNING);
         return;
     }
     DWORD pid = 0;
     std::wstring name;
     if (op != PROC_LOOP_STOP) {
         if (!GetProcSelection(pid, name)) {
-            MessageBoxW(g_procWnd, L"请先在列表中选择一个进程。", L"提示", MB_ICONINFORMATION);
+            TopMostMessageBox(g_procWnd, L"请先在列表中选择一个进程。", L"提示", MB_ICONINFORMATION);
             return;
         }
     }
@@ -1083,7 +1083,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             } else {
                 PostLog("\r\n[设置] 已保存\r\n", false);
             }
-            MessageBoxW(h, L"配置已保存。", L"提示", MB_ICONINFORMATION | MB_TOPMOST);
+            TopMostMessageBox(h, L"配置已保存。", L"提示", MB_ICONINFORMATION | MB_TOPMOST);
         } else if (id == IDC_SET_CLOSE || id == IDCANCEL) {
             DestroyWindow(h);
         }
@@ -1343,7 +1343,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     // 单实例保护：同一会话只允许一个 CIM2 服务端（双开会顺延端口、各自占 HTTP、互写注册表）
     HANDLE hServerSingle = CreateMutexW(nullptr, TRUE, L"Local\\CIM2Server_SingleInstance_v1");
     if (hServerSingle && GetLastError() == ERROR_ALREADY_EXISTS) {
-        MessageBoxW(nullptr, L"CIM2 服务端已经在运行，请勿重复启动。", L"CIM2",
+        TopMostMessageBox(nullptr, L"CIM2 服务端已经在运行，请勿重复启动。", L"CIM2",
                     MB_OK | MB_ICONINFORMATION);
         return 0;
     }
@@ -1362,7 +1362,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
 
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        MessageBoxW(nullptr, L"WSAStartup 失败", L"错误", MB_ICONERROR);
+        TopMostMessageBox(nullptr, L"WSAStartup 失败", L"错误", MB_ICONERROR);
         return 1;
     }
 
@@ -1375,7 +1375,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     g_localIp = GetLocalIPv4();
 
     if (!RegisterWindowClasses(inst)) {
-        MessageBoxW(nullptr, L"窗口类注册失败", L"错误", MB_ICONERROR);
+        TopMostMessageBox(nullptr, L"窗口类注册失败", L"错误", MB_ICONERROR);
         WSACleanup();
         Gdiplus::GdiplusShutdown(gdipToken);
         return 1;
@@ -1386,7 +1386,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1360, 840,
         nullptr, nullptr, inst, nullptr);
     if (!g_main) {
-        MessageBoxW(nullptr, L"主窗口创建失败", L"错误", MB_ICONERROR);
+        TopMostMessageBox(nullptr, L"主窗口创建失败", L"错误", MB_ICONERROR);
         WSACleanup();
         Gdiplus::GdiplusShutdown(gdipToken);
         return 1;
@@ -1410,7 +1410,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
         if (!StartListen(g_port, chosenPort)) {
             PostLog("[服务] TCP 端口被占用：" + std::to_string(g_port) +
                     " 起连续 20 个端口都无法绑定，客户端将无法回连。\r\n", false);
-            MessageBoxW(g_main,
+            TopMostMessageBox(g_main,
                         L"TCP 端口被占用（6600 起连续 20 个端口都无法绑定），\n"
                         L"客户端将无法回连。请关闭占用端口的程序（如浮冰 / 旧版实例）后重试。",
                         L"CIM2 启动提示", MB_OK | MB_ICONWARNING);

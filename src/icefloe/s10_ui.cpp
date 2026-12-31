@@ -149,7 +149,7 @@ LRESULT CALLBACK DeployProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             std::string ip;
             std::wstring err;
             if (!ComputeDeployTarget(h, ip, err)) {
-                MessageBoxW(h, err.c_str(), L"提示", MB_ICONINFORMATION | MB_TOPMOST);
+                TopMostMessageBox(h, err.c_str(), L"提示", MB_ICONINFORMATION | MB_TOPMOST);
                 return 0;
             }
             wchar_t nob[16] = {0};
@@ -166,7 +166,7 @@ LRESULT CALLBACK DeployProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == IDC_DEP_SELECTED && code == BN_CLICKED) {
             auto ips = SelectedIps();
             if (ips.empty()) {
-                MessageBoxW(h, L"当前没有选中的学生（在主界面点击磁贴选择）。",
+                TopMostMessageBox(h, L"当前没有选中的学生（在主界面点击磁贴选择）。",
                             L"提示", MB_ICONINFORMATION | MB_TOPMOST);
                 return 0;
             }
@@ -486,7 +486,7 @@ static std::string BuildRunPacket(const std::wstring& path, const std::wstring& 
 
 static void DoBatchMessage() {
     auto ips = SelectedIps();
-    if (ips.empty()) { MessageBoxW(g_main, L"请先选择学生。", L"提示", MB_OK); return; }
+    if (ips.empty()) { TopMostMessageBox(g_main, L"请先选择学生。", L"提示", MB_OK); return; }
     std::wstring text = PromptInput(g_main, L"远程消息", L"请输入要显示在客户端的消息：");
     if (text.empty()) return;
     std::string payload = WideToUtf8(text);
@@ -501,7 +501,7 @@ static void DoBatchMessage() {
 
 static void DoOpenUrl() {
     auto ips = SelectedIps();
-    if (ips.empty()) { MessageBoxW(g_main, L"请先选择学生。", L"提示", MB_OK); return; }
+    if (ips.empty()) { TopMostMessageBox(g_main, L"请先选择学生。", L"提示", MB_OK); return; }
     std::wstring url = PromptInput(g_main, L"打开网址", L"请输入网址（如 https://...）：");
     url = TrimW(url);
     if (url.empty()) return;
@@ -520,10 +520,10 @@ static void DoOpenUrl() {
 
 static void DoRemoteRun() {
     auto ips = SelectedIps();
-    if (ips.empty()) { MessageBoxW(g_main, L"请先选择学生。", L"提示", MB_OK); return; }
+    if (ips.empty()) { TopMostMessageBox(g_main, L"请先选择学生。", L"提示", MB_OK); return; }
     std::wstring path, args;
     if (!PromptRun(g_main, path, args)) return;
-    if (path.empty()) { MessageBoxW(g_main, L"程序路径不能为空。", L"提示", MB_OK); return; }
+    if (path.empty()) { TopMostMessageBox(g_main, L"程序路径不能为空。", L"提示", MB_OK); return; }
     std::string payload = BuildRunPacket(path, args);
     std::string comd = BuildRun(path, args);
     int viaTcp = 0, viaComd = 0;
@@ -1123,7 +1123,7 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             DoRemoteRun();
         } else if (id == IDC_BTN_SCREEN) {
             auto ips = SelectedIps();
-            if (ips.empty()) MessageBoxW(h, L"请先选择一个学生。", L"提示", MB_OK);
+            if (ips.empty()) TopMostMessageBox(h, L"请先选择一个学生。", L"提示", MB_OK);
             else OpenScreenFor(ips.front());
         } else if (id == IDC_BTN_LOG) {
             ToggleLogWindow();

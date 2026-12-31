@@ -65,6 +65,7 @@
 #include "src/fx/fx_api.h"
 #include "src/core/outbox.h"
 #include "src/core/file_sink.h"
+#include "src/core/topmost_msgbox.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>

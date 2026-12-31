@@ -178,7 +178,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     // 单实例保护：同一会话只允许一个浮冰服务端（双开会顺延端口、各自占 HTTP、重复群发并互写注册表）
     HANDLE hServerSingle = CreateMutexW(nullptr, TRUE, L"Local\\IceFloeServer_SingleInstance_v1");
     if (hServerSingle && GetLastError() == ERROR_ALREADY_EXISTS) {
-        MessageBoxW(nullptr, L"浮冰服务端已经在运行，请勿重复启动。", L"IceFloe",
+        TopMostMessageBox(nullptr, L"浮冰服务端已经在运行，请勿重复启动。", L"IceFloe",
                     MB_OK | MB_ICONINFORMATION);
         return 0;
     }
@@ -243,7 +243,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         if (g_listen == INVALID_SOCKET) {
             Log("监听端口失败：从 " + std::to_string(g_port) + " 起 20 个端口全部被占用，错误码 " +
                 std::to_string(WSAGetLastError()));
-            MessageBoxW(g_main,
+            TopMostMessageBox(g_main,
                         L"TCP 端口被占用（6600 起连续 20 个端口都无法绑定），\n"
                         L"客户端将无法回连。请关闭占用端口的程序（如 CIM2 / 旧版实例）后重试，\n"
                         L"或在「设置」里换一个端口。",

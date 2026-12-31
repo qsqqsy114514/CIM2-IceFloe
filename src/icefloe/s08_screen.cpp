@@ -564,7 +564,7 @@ void OpenScreenFor(const std::string& ip) {
             auto it = g_students.find(ip);
             if (it != g_students.end()) comp = it->second.computer;
         }
-        MessageBoxW(g_main,
+        TopMostMessageBox(g_main,
             (L"该目标尚未运行 IceFloe 客户端，无法监视屏幕。\n\n" + comp +
              L"\n请先选中它并点击“投递客户端”。").c_str(),
             L"提示", MB_ICONINFORMATION | MB_TOPMOST);
@@ -579,7 +579,7 @@ void OpenScreenFor(const std::string& ip) {
         SendMessageW(oldWnd, WM_CLOSE, 0, 0);
     }
     if (!c) {
-        MessageBoxW(g_main, L"连接已断开。", L"提示", MB_ICONINFORMATION | MB_TOPMOST);
+        TopMostMessageBox(g_main, L"连接已断开。", L"提示", MB_ICONINFORMATION | MB_TOPMOST);
         return;
     }
     {

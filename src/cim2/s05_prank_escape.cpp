@@ -43,7 +43,7 @@ static const wchar_t* kEscNames[10] = {
 static void SendPrankKind(int kind) {
     auto c = GetClient(g_sel);
     if (!c || !c->alive.load()) {
-        MessageBoxW(g_prankWnd, L"目标客户端已断开。", L"提示", MB_ICONWARNING);
+        TopMostMessageBox(g_prankWnd, L"目标客户端已断开。", L"提示", MB_ICONWARNING);
         return;
     }
 
@@ -64,7 +64,7 @@ static void SendPrankKind(int kind) {
     PutU32(payload, (uint32_t)param);
 
     if (!SendTo(c, MSG_PRANK, payload.data(), payload.size())) {
-        MessageBoxW(g_prankWnd, L"发送失败：连接已断开。", L"提示", MB_ICONWARNING);
+        TopMostMessageBox(g_prankWnd, L"发送失败：连接已断开。", L"提示", MB_ICONWARNING);
         return;
     }
     g_prankTarget = g_sel;
@@ -76,7 +76,7 @@ static void SendPrankKind(int kind) {
 static void SendEscapeAction(int action, const wchar_t* label) {
     auto c = GetClient(g_sel);
     if (!c || !c->alive.load()) {
-        MessageBoxW(g_escWnd, L"目标客户端已断开。", L"提示", MB_ICONWARNING);
+        TopMostMessageBox(g_escWnd, L"目标客户端已断开。", L"提示", MB_ICONWARNING);
         return;
     }
     uint8_t a = (uint8_t)action;

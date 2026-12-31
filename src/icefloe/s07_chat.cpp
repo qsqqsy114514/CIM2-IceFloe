@@ -550,7 +550,7 @@ void OpenRoomWindow() {
         return;
     }
     if (sel.empty()) {
-        MessageBoxW(g_main, L"请先在主界面点选要进聊天室的学生（单击磁贴即可选中）。\n\n"
+        TopMostMessageBox(g_main, L"请先在主界面点选要进聊天室的学生（单击磁贴即可选中）。\n\n"
                             L"聊天室只对选中的学生开放，不会把全班都拉进来。",
                     L"IceFloe - 聊天室", MB_OK | MB_ICONINFORMATION);
         return;
