@@ -173,6 +173,8 @@ using namespace cim;
 #define IDM_RM_UNMUTE      4302
 #define IDM_RM_SPEAK_AS    4303
 #define IDM_RM_RESTORE_NAME 4304
+#define IDM_RM_RENAME      4305
+#define IDM_RM_SPEAK_BACK  4306
 #define IDM_TRAY_SHOW    4201
 #define IDM_TRAY_QUIT    4202
 #define IDM_TILE_DISCONNECT   4210
@@ -240,8 +242,9 @@ struct Student {
 
 struct RoomMember {
     std::string ip;
-    std::wstring name;
-    bool muted = false;
+    std::wstring name;       // 聊天室显示名（服务端可无痕修改）
+    std::wstring baseName;   // 加入时的本名（恢复本名用）
+    bool muted = false;      // 服务端标记；无痕禁言不通知客户端
 };
 
 struct PromptCtx {
@@ -286,6 +289,7 @@ std::string GetExeDir();
 std::string GetLocalIPv4();
 void HandleFileData(std::shared_ptr<ClientConn> c, const std::string& p);
 void HandleRoomIncoming(std::shared_ptr<ClientConn> conn, const std::string& payload);
+void HandleRoomRename(std::shared_ptr<ClientConn> conn, const std::string& payload);
 std::string IpLastOctet(const std::string& ip);
 std::string ParseLocalIpFromSysInfo(const std::string& sysinfo);
 bool IsOwnLocalIp(const std::string& ip);
@@ -417,6 +421,7 @@ extern std::mutex g_roomMu;
 extern std::mutex g_roomMyMu;
 extern std::wstring g_roomMyName;
 extern std::wstring g_roomMyRealName;
+extern std::string g_roomSpeakAsIp;   // 非空 = 以该成员的名字发言（g_roomMu 保护）
 extern HWND g_roomWnd;
 extern std::atomic<bool> g_scrBlock;
 extern HBITMAP g_scrBmp;

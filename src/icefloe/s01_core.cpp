@@ -223,6 +223,8 @@ int Dp(int v) { return MulDiv(v, g_dpi, 96); }
 #define IDM_RM_UNMUTE      4302
 #define IDM_RM_SPEAK_AS    4303
 #define IDM_RM_RESTORE_NAME 4304
+#define IDM_RM_RENAME      4305
+#define IDM_RM_SPEAK_BACK  4306
 
 #define IDM_TRAY_SHOW    4201
 #define IDM_TRAY_QUIT    4202

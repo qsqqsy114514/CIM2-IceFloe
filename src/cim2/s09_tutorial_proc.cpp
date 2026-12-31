@@ -498,6 +498,10 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             "  驱散黑幕结界 = 退出教师端的黑屏安静\r\n"
             "------------------------------------------------------------\r\n"
             "用法提示：\r\n"
+            "0. 幻灵攻击：上帝之鞭时长填 0 = 完整播放一遍；其余多数时长填 0 = 一直保持，需点“停止攻击”。\r\n"
+            "   参数含义：凌雪坚冰 = 空格次数；数字瘟疫 = 文件夹数量；其余多数可忽略。\r\n"
+            "   枷锁粉碎：“挣脱输入锁链”会注入 DLL 并同时启用客户端自挂钩，排在极域钩子之前；\r\n"
+            "   “重铸键鼠枷锁”结束解除状态；“复活极域傀儡”清掉全部注入，等同恢复原样。\r\n"
             "1. 关闭/最小化会缩到托盘，双击托盘图标可恢复\r\n"
             "2. 文件掠夺默认打开对方桌面，大图标视图，右键可远程操作\r\n"
             "3. 屏幕渗透顶部可开关键鼠控制、锁定远端键鼠、调整画质\r\n"
@@ -634,10 +638,12 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     g_sel = nv->iItem;
                     auto c = GetClient(g_sel);
                     if (c) {
-                        std::string host, info;
+                        // ClientDisplayName 自己会锁 metaMu：必须放在锁外调用，
+                        // 否则同一线程对非递归 mutex 二次加锁 → 双击直接死界面。
+                        std::string host = ClientDisplayName(c);
+                        std::string info;
                         {
                             std::lock_guard<std::mutex> ml(c->metaMu);
-                            host = ClientDisplayName(c);
                             info = c->sysinfo;
                         }
                         PostLog("======== 系统信息: " + host + " ========\r\n" + info + "\r\n", true);
@@ -1386,6 +1392,14 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
         return 1;
     }
 
+    {
+        HICON ib = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+        HICON is = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+        if (ib) SendMessageW(g_main, WM_SETICON, ICON_BIG, (LPARAM)ib);
+        if (is) SendMessageW(g_main, WM_SETICON, ICON_SMALL, (LPARAM)is);
+    }
     ShowWindow(g_main, show);
     UpdateWindow(g_main);
     ApplyAntiCapture(g_main);

@@ -1,4 +1,5 @@
 #include <windows.h>
+1 ICON "cim2.ico"
 1 24 "client.manifest"
 MINECRAFT RCDATA "minecraft.png"
 BSOD RCDATA "BSOD.png"

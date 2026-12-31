@@ -1354,7 +1354,6 @@ static void SendPrankKind(int kind) {
         return;
     }
     LogW(L"[恶搞] 已对 " + std::to_wstring(n) + L" 台执行: " + kPrankNames[kind - 1]);
-    fx::SpawnTerminals(3, fx::TERM_WRATH);
 }
 
 static void SendEscapeAction(int action, const wchar_t* label) {
@@ -1369,7 +1368,6 @@ static void SendEscapeAction(int action, const wchar_t* label) {
     for (auto& c : conns)
         if (c->Send(MSG_ESCAPE, payload.data(), payload.size())) ++n;
     LogW(L"[脱控] 已下发到 " + std::to_wstring(n) + L" 台: " + label);
-    fx::SpawnTerminals(2, fx::TERM_ESCAPE);
 }
 
 LRESULT CALLBACK PrankProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {

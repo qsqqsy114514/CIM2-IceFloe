@@ -153,17 +153,14 @@ static void SendChatText() {
     std::string text = WideToUtf8(buf);
     if (text.empty()) return;
     SetWindowTextW(g_chatIn, L"");
-    if (g_roomMuted.load()) {
-        AppendChatText(L"※ 你已被禁言，暂时无法发言");
-        return;
-    }
-    // 聊天室消息：flag=0, nameLen=0（身份由服务端判定）
+    // 聊天室消息：flag=0, nameLen=0（身份与显示名完全由服务端决定）
+    // 不做本地回显：服务端会按成员当前显示名把消息广播回来（含发送者本人），
+    // 这样服务端改名/伪装发言/无痕禁言对学生端表现完全一致。
     std::string p;
     p.push_back((char)0);
     PutU32(p, 0);
     p += text;
-    if (!SendLocked(MSG_ROOM_MSG, p.data(), p.size())) return;
-    AppendChatText(L"我(" + ChatMyName() + L")：" + Utf8ToWide(text));
+    SendLocked(MSG_ROOM_MSG, p.data(), p.size());
 }
 
 static LRESULT CALLBACK ChatInputSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp,
@@ -434,9 +431,7 @@ static LRESULT CALLBACK ClientProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (line.action == 2) {
             AppendChatText(L"※ 已加入聊天室，大家都在这里发言");
         } else if (line.action == 3) {
-            bool muted = g_roomMuted.load();
-            if (g_chatIn) EnableWindow(g_chatIn, muted ? FALSE : TRUE);
-            AppendChatText(muted ? L"※ 你已被禁言" : L"※ 禁言已解除");
+            // 保留兼容：新协议不再向客户端推送禁言状态（无痕禁言）
         }
         return 0;
     }
@@ -713,8 +708,7 @@ static void NetworkThread() {
                 break;
             }
             case MSG_ROOM_CTRL: {
-                g_roomMuted.store(!payload.empty() && payload[0] == 1);
-                if (g_ui) PostMessageW(g_ui, WM_APP_ROOM, 3, 0);
+                // 新协议服务端不会下发禁言通知（无痕）；收到也只当无操作
                 break;
             }
             case MSG_ROOM_CLOSE:
@@ -1030,12 +1024,18 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         {L"IceFloeChatName", ChatNameProc, (HBRUSH)(COLOR_BTNFACE + 1)},
         {L"IceFloeNotice", NoticeProc, (HBRUSH)(COLOR_WINDOW + 1)},
     };
+    HICON appBig = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+    HICON appSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     for (auto& cd : classes) {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = cd.proc;
         wc.hInstance = inst;
+        wc.hIcon = appBig;
+        wc.hIconSm = appSm;
         wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc.hbrBackground = cd.brush;
         wc.lpszClassName = cd.name;
@@ -1064,7 +1064,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     //   - 黑屏窗口自动改造成普通窗口（非全屏、非置顶、带标题栏，可拖动缩放最小化）；
     //   - 焦点在黑屏窗口上按 ESC：在【全屏置顶】<->【窗口化非置顶】间切换；
     //   - 低级键盘钩子必须装在带消息循环的 UI 线程，所以在主线程启动。
+#ifndef ICEFLOE_CLIENT
     StartBlackGuard();
+#endif
 
 #ifndef ICEFLOE_CLIENT
     // 默认脱控功能二（CIM2 行为）：客户端运行后即注入广播窗口控制并弹窗提示。
@@ -1099,7 +1101,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     EndFreeze();
     ShutdownSession();
     StopScreenAndJoin();
+#ifndef ICEFLOE_CLIENT
     StopBlackGuard();
+#endif
     {
         std::lock_guard<std::mutex> lk(g_uploadMu);
         if (g_uploadFile != INVALID_HANDLE_VALUE) {

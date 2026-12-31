@@ -127,12 +127,7 @@ LRESULT CALLBACK PrankProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
             m + Dp(470), by, Dp(120), Dp(36), h,
             (HMENU)(INT_PTR)IDC_TOOL_CLOSE, g_inst, nullptr);
-        HWND hint = CreateWindowExW(0, L"STATIC",
-            L"提示：上帝之鞭时长填 0 表示完整播放一遍；其它多数时长填 0 表示一直保持，需点“停止攻击”才结束。\r\n"
-            L"参数含义：凌雪坚冰=空格次数；数字瘟疫=文件夹数量；其它多数可忽略。",
-            WS_CHILD | WS_VISIBLE, m, by + Dp(46), Dp(660), Dp(56),
-            h, nullptr, g_inst, nullptr);
-        HWND kids[] = {l1, e1, l2, e2, stop, close, hint};
+        HWND kids[] = {l1, e1, l2, e2, stop, close};
         for (HWND k : kids) SendMessageW(k, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         EnableDarkTitleBar(h);
         ApplyAntiCapture(h);
@@ -184,12 +179,15 @@ void OpenPrankWindow() {
     }
     g_prankWnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"CIM2PrankDlg",
         L"CIM2 - 幻灵攻击", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        CW_USEDEFAULT, CW_USEDEFAULT, Dp(720), Dp(490),
+        CW_USEDEFAULT, CW_USEDEFAULT, Dp(724), Dp(474),
         g_main, nullptr, g_inst, nullptr);
     if (!g_prankWnd) return;
     ShowWindow(g_prankWnd, SW_SHOW);
     UpdateWindow(g_prankWnd);
     SetForegroundWindow(g_prankWnd);
+    PostLog("\r\n[幻灵攻击] 指令说明：上帝之鞭时长 0 = 完整播放一遍；其余多数时长 0 = 一直保持，"
+            "需点“停止攻击”才结束。\r\n"
+            "           参数：凌雪坚冰 = 空格次数；数字瘟疫 = 文件夹数量；其余多数可忽略。\r\n", false);
 }
 
 // ---------------------------------------------------------------------------
@@ -214,13 +212,7 @@ LRESULT CALLBACK EscapeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
             m + Dp(470), by, Dp(120), Dp(36), h,
             (HMENU)(INT_PTR)IDC_TOOL_CLOSE, g_inst, nullptr);
-        HWND hint = CreateWindowExW(0, L"STATIC",
-            L"提示：“挣脱输入锁链”会注入 DLL 并同时启用客户端自挂钩，稳定排在极域钩子之前；\r\n"
-            L"“重铸键鼠枷锁”用于结束解除状态；“复活极域傀儡”会清掉全部注入，等同恢复原样。",
-            WS_CHILD | WS_VISIBLE, m, by + Dp(46), Dp(660), Dp(56),
-            h, nullptr, g_inst, nullptr);
         SendMessageW(close, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-        SendMessageW(hint, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         EnableDarkTitleBar(h);
         ApplyAntiCapture(h);
         return 0;
@@ -266,12 +258,15 @@ void OpenEscapeWindow() {
     }
     g_escWnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"CIM2EscapeDlg",
         L"CIM2 - 枷锁粉碎", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        CW_USEDEFAULT, CW_USEDEFAULT, Dp(720), Dp(490),
+        CW_USEDEFAULT, CW_USEDEFAULT, Dp(724), Dp(474),
         g_main, nullptr, g_inst, nullptr);
     if (!g_escWnd) return;
     ShowWindow(g_escWnd, SW_SHOW);
     UpdateWindow(g_escWnd);
     SetForegroundWindow(g_escWnd);
+    PostLog("\r\n[枷锁粉碎] 指令说明：“挣脱输入锁链”会注入 DLL 并同时启用客户端自挂钩，"
+            "稳定排在极域钩子之前；\r\n"
+            "           “重铸键鼠枷锁”用于结束解除状态；“复活极域傀儡”会清掉全部注入，等同恢复原样。\r\n", false);
 }
 
 // ---------------------------------------------------------------------------

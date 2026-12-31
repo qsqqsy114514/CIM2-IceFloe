@@ -222,6 +222,14 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, Dp(1280), Dp(780),
         nullptr, nullptr, inst, nullptr);
     if (!g_main) return 1;
+    {
+        HICON ib = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+        HICON is = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+        if (ib) SendMessageW(g_main, WM_SETICON, ICON_BIG, (LPARAM)ib);
+        if (is) SendMessageW(g_main, WM_SETICON, ICON_SMALL, (LPARAM)is);
+    }
     ShowWindow(g_main, SW_SHOW);
     UpdateWindow(g_main);
     PostMessageW(g_main, WM_APP_TUTORIAL, 0, 0);

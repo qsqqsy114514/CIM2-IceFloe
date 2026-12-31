@@ -29,9 +29,20 @@
 
 #include "icefloe_app.h"
 
-// 聊天室：一个大局域聊天室，选中的学生一起加进来；
-// 服务端可以禁言 / 解禁某个成员，也可以以某个成员的名字发言。
+// 聊天室：一个大局域聊天室，服务端邀请选中的学生进来。
+// 设计目标（服务端“上帝视角”，学生端全程无感）：
+//   - 正常聊天：学生发消息 → 服务端用成员当前显示名广播给全体（含发送者本人），
+//     客户端不再本地回显，所有人看到的署名一致；
+//   - 无痕禁言：只改服务端成员标记，不通知被禁言者也不通知其他人；
+//     被禁言者发消息时，服务端把这条消息原样回显给他自己（他以为发出去了），
+//     其他成员收不到；只有服务端日志/成员列表标注 [禁言]；
+//   - 伪装发言：服务端选中某成员后“以 TA 的名字发言”，按该成员当前显示名广播给全体；
+//   - 无痕改名：服务端可随时改任一成员在聊天室里的显示名（或恢复本名），
+//     不通知本人；之后他/她发出的消息（含服务端回显）都按新显示名呈现；
+//   - 学生自己的改名请求（MSG_ROOM_CTRL 3）更新其显示名，不向其他人播报系统消息。
 // ---------------------------------------------------------------------------
+static std::string g_roomMenuIp;   // 右键菜单目标成员 IP（g_roomMu 保护）
+
 static std::string BuildRoomMsg(uint8_t flag, const std::wstring& name,
                                 const std::wstring& text) {
     std::string n = WideToUtf8(name);
@@ -55,10 +66,16 @@ void AppendRoomLine(const std::wstring& line) {
 void BroadcastRoom(uint8_t flag, const std::wstring& name,
                           const std::wstring& text, const std::string& excludeIp) {
     std::string pkt = BuildRoomMsg(flag, name, text);
-    std::lock_guard<std::mutex> lk(g_roomMu);
-    for (auto& m : g_roomMembers) {
-        if (m.ip == excludeIp) continue;
-        auto c = FindConn(m.ip);
+    std::vector<std::string> ips;
+    {
+        std::lock_guard<std::mutex> lk(g_roomMu);
+        for (auto& m : g_roomMembers) {
+            if (!excludeIp.empty() && m.ip == excludeIp) continue;
+            ips.push_back(m.ip);
+        }
+    }
+    for (auto& ip : ips) {
+        auto c = FindConn(ip);
         if (c) c->Send(MSG_ROOM_MSG, pkt.data(), pkt.size());
     }
 }
@@ -70,6 +87,7 @@ static void CloseRoomSession() {
         std::lock_guard<std::mutex> lk(g_roomMu);
         for (auto& m : g_roomMembers) ips.push_back(m.ip);
         g_roomMembers.clear();
+        g_roomSpeakAsIp.clear();
     }
     for (auto& ip : ips) {
         auto c = FindConn(ip);
@@ -93,12 +111,14 @@ void FlushRoomUi() {
         SendMessageW(g_roomLog, EM_SETSEL, (WPARAM)len2, (LPARAM)len2);
         SendMessageW(g_roomLog, EM_SCROLLCARET, 0, 0);
     }
-    // 成员列表
+    // 成员列表（[禁言] 标记只有服务端看得到）
     if (g_roomList) {
         std::vector<RoomMember> members;
+        std::string speakAs;
         {
             std::lock_guard<std::mutex> lk(g_roomMu);
             members = g_roomMembers;
+            speakAs = g_roomSpeakAsIp;
         }
         SendMessageW(g_roomList, LB_RESETCONTENT, 0, 0);
         for (auto& m : members) {
@@ -106,21 +126,28 @@ void FlushRoomUi() {
             if (m.muted) line += L"  [禁言]";
             SendMessageW(g_roomList, LB_ADDSTRING, 0, (LPARAM)line.c_str());
         }
-    }
-    // 身份标签
-    if (g_roomIdLabel) {
-        std::wstring id, real;
-        {
-            std::lock_guard<std::mutex> lk(g_roomMyMu);
-            id = g_roomMyName;
-            real = g_roomMyRealName;
+        // 身份标签
+        if (g_roomIdLabel) {
+            std::wstring teacher;
+            {
+                std::lock_guard<std::mutex> lk(g_roomMyMu);
+                teacher = g_roomMyName;
+            }
+            std::wstring who;
+            if (!speakAs.empty()) {
+                for (auto& m : members)
+                    if (m.ip == speakAs) { who = m.name; break; }
+            }
+            if (!who.empty())
+                SetWindowTextW(g_roomIdLabel,
+                    (L"当前身份：正在以「" + who + L"」的名字发言（右键成员可切回老师）").c_str());
+            else
+                SetWindowTextW(g_roomIdLabel, (L"当前身份：" + teacher).c_str());
         }
-        SetWindowTextW(g_roomIdLabel,
-            (L"我的名字: " + id + (id == real ? L"" : L"（以他人身份发言）")).c_str());
     }
 }
 
-// 学生进入聊天室（弹窗 + 加入成员列表 + 全员播报）
+// 学生进入聊天室（弹窗 + 加入成员列表 + 播报）
 static void JoinRoomIp(const std::string& ip) {
     auto c = FindConn(ip);
     if (!c) return;
@@ -130,22 +157,21 @@ static void JoinRoomIp(const std::string& ip) {
         std::lock_guard<std::mutex> lk(g_roomMu);
         for (auto& m : g_roomMembers)
             if (m.ip == ip) { already = true; break; }
+        if (!already) {
+            RoomMember mm;
+            mm.ip = ip;
+            mm.baseName = name;
+            mm.name = name;
+            g_roomMembers.push_back(mm);
+        }
     }
     if (already) return;
-    {
-        std::lock_guard<std::mutex> lk(g_roomMu);
-        RoomMember mm;
-        mm.ip = ip;
-        mm.name = name;
-        g_roomMembers.push_back(mm);
-    }
     c->Send(MSG_ROOM_JOIN, nullptr, 0);
     AppendRoomLine(L"※ " + name + L" 加入了聊天室");
     BroadcastRoom(1, L"", name + L" 加入了聊天室", ip);
 }
 
-// 只邀请「主界面当前选中」的学生；没选人时不再退化成“全机房都加入”——
-// 那正是旧版聊天室把所有人都拉进来的原因。
+// 只邀请「主界面当前选中」的学生；没选人时不再退化成“全机房都加入”
 static int InviteSelectedToRoom() {
     std::vector<std::string> ips = SelectedIps();
     if (ips.empty()) return 0;
@@ -160,7 +186,7 @@ static int InviteSelectedToRoom() {
     return n;
 }
 
-// 收到学生的聊天室消息（MSG_ROOM_MSG 结构化 / MSG_CHAT 旧协议）
+// 收到学生的聊天消息（MSG_ROOM_MSG 结构化 / MSG_CHAT 旧协议）
 void HandleRoomIncoming(std::shared_ptr<ClientConn> conn, const std::string& payload) {
     std::string ip = conn->ip;
     std::wstring text;
@@ -173,7 +199,7 @@ void HandleRoomIncoming(std::shared_ptr<ClientConn> conn, const std::string& pay
     }
     if (TrimW(text).empty()) return;
 
-    // 优先用成员表里的名字（支持客户端改名）
+    // 身份与显示名一律以服务端成员表为准，客户端自报的名字不可信
     std::wstring name;
     bool muted = false, inRoom = false;
     {
@@ -184,14 +210,37 @@ void HandleRoomIncoming(std::shared_ptr<ClientConn> conn, const std::string& pay
     }
     if (!inRoom) return;   // 聊天室已关闭 / 未加入的成员不转发
     if (name.empty()) name = StudentNameOfIp(ip);
+
     if (muted) {
-        std::string pkt = BuildRoomMsg(1, L"", L"你已被禁言，消息没有发出");
+        // 无痕禁言：只把这条消息回显给发送者本人（让他以为发出去了），其他人收不到；
+        // 不发任何“你已被禁言”的提示。
+        std::string pkt = BuildRoomMsg(0, name, text);
         conn->Send(MSG_ROOM_MSG, pkt.data(), pkt.size());
-        AppendRoomLine(L"※ [已拦截] " + name + L"（被禁言）试图发言");
+        AppendRoomLine(L"※ [禁言·仅本人可见] " + name + L"：" + text);
         return;
     }
-    AppendRoomLine(name + L"：" + text);
-    BroadcastRoom(0, name, text, ip);
+    std::wstring line = name + L"：" + text;
+    AppendRoomLine(line);
+    // 含发送者本人在内全员广播（客户端不回显，所以发送者也按服务端署名显示）
+    BroadcastRoom(0, name, text, std::string());
+}
+
+// 学生自己改名：MSG_ROOM_CTRL [u8 3][utf8 名字]。只改服务端成员表的显示名，
+// 不向其他成员播报系统消息（下一条消息自然按新名字显示）。
+void HandleRoomRename(std::shared_ptr<ClientConn> conn, const std::string& payload) {
+    if (payload.empty() || payload[0] != 3) return;
+    std::wstring nn = TrimW(Utf8ToWide(payload.substr(1)));
+    if (nn.empty() || nn.size() > 24) return;
+    std::wstring old;
+    bool inRoom = false;
+    {
+        std::lock_guard<std::mutex> lk(g_roomMu);
+        for (auto& m : g_roomMembers)
+            if (m.ip == conn->ip) { old = m.name; m.name = nn; inRoom = true; break; }
+    }
+    if (!inRoom) return;
+    AppendRoomLine(L"※ 「" + old + L"」改名为「" + nn + L"」");
+    if (g_roomWnd) PostMessageW(g_roomWnd, WM_APP_ROOM, 1, 0);
 }
 
 static void SendRoomText() {
@@ -201,78 +250,70 @@ static void SendRoomText() {
     std::wstring w = TrimW(buf);
     SetWindowTextW(g_roomIn, L"");
     if (w.empty()) return;
+
+    // 发言署名：若正“以某成员身份发言”则用其当前显示名，否则用老师自己的名字
     std::wstring as;
+    bool speakAsAlive = false;
     {
+        std::lock_guard<std::mutex> lk(g_roomMu);
+        if (!g_roomSpeakAsIp.empty()) {
+            for (auto& m : g_roomMembers) {
+                if (m.ip == g_roomSpeakAsIp) { as = m.name; speakAsAlive = true; break; }
+            }
+            if (!speakAsAlive) g_roomSpeakAsIp.clear();
+        }
+    }
+    if (!speakAsAlive) {
         std::lock_guard<std::mutex> lk(g_roomMyMu);
         as = g_roomMyName;
     }
     AppendRoomLine(as + L"：" + w);
     BroadcastRoom(0, as, w, std::string());
-}
-
-static void RoomSetMuted(int index, bool muted) {
-    std::string ip;
-    std::wstring name;
-    {
-        std::lock_guard<std::mutex> lk(g_roomMu);
-        if (index < 0 || index >= (int)g_roomMembers.size()) return;
-        g_roomMembers[(size_t)index].muted = muted;
-        ip = g_roomMembers[(size_t)index].ip;
-        name = g_roomMembers[(size_t)index].name;
-    }
-    auto c = FindConn(ip);
-    if (c) {
-        std::string p(1, (char)(muted ? 1 : 2));
-        c->Send(MSG_ROOM_CTRL, p.data(), p.size());
-    }
-    AppendRoomLine(muted ? L"※ " + name + L" 已被禁言" : L"※ " + name + L" 解除禁言");
-    BroadcastRoom(1, L"", (muted ? name + L" 已被禁言" : name + L" 解除禁言"), std::string());
     if (g_roomWnd) PostMessageW(g_roomWnd, WM_APP_ROOM, 1, 0);
 }
 
-static void RoomShowContextMenu(HWND h, int index) {
-    std::vector<RoomMember> members;
+// 禁言 / 解禁：只改服务端状态，不通知任何人（无痕）
+static void RoomSetMuted(const std::string& ip, bool muted) {
+    std::wstring name;
+    bool found = false;
     {
         std::lock_guard<std::mutex> lk(g_roomMu);
-        members = g_roomMembers;
-    }
-    if (index < 0 || index >= (int)members.size()) return;
-    const RoomMember& m = members[(size_t)index];
-
-    HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, IDM_RM_MUTE, m.muted ? L"禁言（已禁言）" : L"禁言");
-    AppendMenuW(menu, MF_STRING, IDM_RM_UNMUTE, m.muted ? L"解除禁言" : L"解除禁言（未禁言）");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    std::wstring speakAs = L"以「" + m.name + L"」的名字发言";
-    AppendMenuW(menu, MF_STRING, IDM_RM_SPEAK_AS, speakAs.c_str());
-    AppendMenuW(menu, MF_STRING, IDM_RM_RESTORE_NAME, L"恢复本名");
-
-    POINT pt{};
-    GetCursorPos(&pt);
-    int cmd = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, nullptr);
-    DestroyMenu(menu);
-
-    if (cmd == IDM_RM_MUTE) {
-        RoomSetMuted(index, true);
-    } else if (cmd == IDM_RM_UNMUTE) {
-        RoomSetMuted(index, false);
-    } else if (cmd == IDM_RM_SPEAK_AS) {
-        {
-            std::lock_guard<std::mutex> lk(g_roomMyMu);
-            g_roomMyName = m.name;
+        for (auto& m : g_roomMembers) {
+            if (m.ip == ip) {
+                m.muted = muted;
+                name = m.name;
+                found = true;
+                break;
+            }
         }
-        AppendRoomLine(L"※ 现在以「" + m.name + L"」的名字发言");
-        if (g_roomWnd) PostMessageW(g_roomWnd, WM_APP_ROOM, 1, 0);
-    } else if (cmd == IDM_RM_RESTORE_NAME) {
-        std::wstring real;
-        {
-            std::lock_guard<std::mutex> lk(g_roomMyMu);
-            g_roomMyName = g_roomMyRealName;
-            real = g_roomMyName;
-        }
-        AppendRoomLine(L"※ 已恢复本名「" + real + L"」");
-        if (g_roomWnd) PostMessageW(g_roomWnd, WM_APP_ROOM, 1, 0);
     }
+    if (!found) return;
+    AppendRoomLine(muted ? (L"※ 已无痕禁言「" + name + L"」：本人无提示，消息仅本人可见")
+                         : (L"※ 已无痕解除「" + name + L"」的禁言"));
+    if (g_roomWnd) PostMessageW(g_roomWnd, WM_APP_ROOM, 1, 0);
+}
+
+// 服务端改成员显示名（restore=true 恢复加入时的本名）；不通知本人，无痕
+static void RoomRenameMember(const std::string& ip, const std::wstring& newName, bool restore) {
+    std::wstring old, now;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(g_roomMu);
+        for (auto& m : g_roomMembers) {
+            if (m.ip == ip) {
+                old = m.name;
+                m.name = restore ? m.baseName : newName;
+                now = m.name;
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) return;
+    if (old == now) return;
+    AppendRoomLine(restore ? (L"※ 已无痕恢复「" + old + L"」的显示名为「" + now + L"」")
+                           : (L"※ 已无痕把「" + old + L"」的显示名改为「" + now + L"」"));
+    if (g_roomWnd) PostMessageW(g_roomWnd, WM_APP_ROOM, 1, 0);
 }
 
 static LRESULT CALLBACK RoomListSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp,
@@ -283,11 +324,84 @@ static LRESULT CALLBACK RoomListSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp,
         POINT c = pt;
         ScreenToClient(h, &c);
         LRESULT idx = SendMessageW(h, LB_ITEMFROMPOINT, 0, MAKELPARAM(c.x, c.y));
-        if (HIWORD(idx) == 0 && g_roomWnd)
-            PostMessageW(g_roomWnd, WM_APP_ROOM, 2, (LPARAM)LOWORD(idx));
+        if (HIWORD(idx) == 0 && g_roomWnd) {
+            int i = LOWORD(idx);
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> lk(g_roomMu);
+                if (i >= 0 && i < (int)g_roomMembers.size()) {
+                    g_roomMenuIp = g_roomMembers[(size_t)i].ip;
+                    ok = true;
+                }
+            }
+            if (ok) PostMessageW(g_roomWnd, WM_APP_ROOM, 2, 0);
+        }
         return 0;
     }
     return DefSubclassProc(h, msg, wp, lp);
+}
+
+static void RoomShowContextMenu(HWND h) {
+    std::string ip;
+    RoomMember m;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(g_roomMu);
+        ip = g_roomMenuIp;
+        for (auto& x : g_roomMembers)
+            if (x.ip == ip) { m = x; found = true; break; }
+    }
+    if (!found) return;
+
+    bool speakingAsAny = false;
+    {
+        std::lock_guard<std::mutex> lk(g_roomMu);
+        speakingAsAny = !g_roomSpeakAsIp.empty();
+    }
+
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, IDM_RM_MUTE, m.muted ? L"禁言（当前已禁言）" : L"无痕禁言");
+    AppendMenuW(menu, MF_STRING, IDM_RM_UNMUTE, m.muted ? L"解除禁言（无痕）" : L"解除禁言（当前未禁言）");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    std::wstring speakAs = L"以「" + m.name + L"」的身份发言";
+    AppendMenuW(menu, MF_STRING, IDM_RM_SPEAK_AS, speakAs.c_str());
+    AppendMenuW(menu, MF_STRING | (speakingAsAny ? 0 : MF_GRAYED), IDM_RM_SPEAK_BACK, L"切回老师身份");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_RM_RENAME, L"给 TA 改名（无痕）…");
+    AppendMenuW(menu, MF_STRING, IDM_RM_RESTORE_NAME, L"恢复 TA 的本名");
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    int cmd = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, nullptr);
+    DestroyMenu(menu);
+
+    if (cmd == IDM_RM_MUTE) {
+        RoomSetMuted(ip, true);
+    } else if (cmd == IDM_RM_UNMUTE) {
+        RoomSetMuted(ip, false);
+    } else if (cmd == IDM_RM_SPEAK_AS) {
+        {
+            std::lock_guard<std::mutex> lk(g_roomMu);
+            g_roomSpeakAsIp = ip;
+        }
+        AppendRoomLine(L"※ 现在以「" + m.name + L"」的身份发言（学生端无任何提示）");
+        if (g_roomWnd) PostMessageW(g_roomWnd, WM_APP_ROOM, 1, 0);
+    } else if (cmd == IDM_RM_SPEAK_BACK) {
+        {
+            std::lock_guard<std::mutex> lk(g_roomMu);
+            g_roomSpeakAsIp.clear();
+        }
+        AppendRoomLine(L"※ 已切回老师身份");
+        if (g_roomWnd) PostMessageW(g_roomWnd, WM_APP_ROOM, 1, 0);
+    } else if (cmd == IDM_RM_RENAME) {
+        std::wstring out;
+        if (PromptTextEx(h, L"给 TA 改名", L"输入该成员在聊天室里显示的新名字（不会通知本人）：", m.name, out)) {
+            out = TrimW(out);
+            if (!out.empty() && out.size() <= 24) RoomRenameMember(ip, out, false);
+        }
+    } else if (cmd == IDM_RM_RESTORE_NAME) {
+        RoomRenameMember(ip, L"", true);
+    }
 }
 
 static LRESULT CALLBACK RoomInputSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp,
@@ -331,7 +445,7 @@ LRESULT CALLBACK RoomProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE: {
         if (g_antiCapture) SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
         static const struct { int id; const wchar_t* t; int style; } tops[] = {
-            {IDC_ROOM_RENAME, L"改名", BS_PUSHBUTTON},
+            {IDC_ROOM_RENAME, L"我的名字", BS_PUSHBUTTON},
             {IDC_ROOM_CLOSE, L"关闭", BS_PUSHBUTTON},
         };
         for (auto& b : tops) {
@@ -340,7 +454,7 @@ LRESULT CALLBACK RoomProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 (HMENU)(INT_PTR)b.id, g_inst, nullptr);
             SendMessageW(w, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         }
-        g_roomIdLabel = CreateWindowExW(0, L"STATIC", L"当前身份: 老师",
+        g_roomIdLabel = CreateWindowExW(0, L"STATIC", L"当前身份：老师",
             WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, h, (HMENU)(INT_PTR)IDC_ROOM_ID,
             g_inst, nullptr);
         g_roomList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
@@ -384,7 +498,7 @@ LRESULT CALLBACK RoomProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return (LRESULT)(g_brushCard2 ? g_brushCard2 : g_brushCard);
     }
     case WM_APP_ROOM:
-        if (wp == 2) RoomShowContextMenu(h, (int)lp);
+        if (wp == 2) RoomShowContextMenu(h);
         else FlushRoomUi();
         return 0;
     case WM_COMMAND: {
@@ -398,13 +512,11 @@ LRESULT CALLBACK RoomProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 std::lock_guard<std::mutex> lk(g_roomMyMu);
                 cur = g_roomMyName;
             }
-            if (PromptTextEx(h, L"我的名字", L"输入聊天室里显示的名字：", cur, out) &&
+            if (PromptTextEx(h, L"我的名字", L"输入老师这个身份在聊天室里显示的名字（仅服务端自己可见）：", cur, out) &&
                 !TrimW(out).empty()) {
                 std::lock_guard<std::mutex> lk(g_roomMyMu);
-                g_roomMyRealName = TrimW(out);
-                g_roomMyName = g_roomMyRealName;
-                AppendRoomLine(L"※ 我改名为「" + g_roomMyName + L"」");
-                BroadcastRoom(1, L"", L"老师改名为「" + g_roomMyName + L"」", std::string());
+                g_roomMyName = TrimW(out);
+                AppendRoomLine(L"※ 老师身份显示名改为「" + g_roomMyName + L"」");
             }
             FlushRoomUi();
         } else if (id == IDC_ROOM_CLOSE || id == IDCANCEL) {
@@ -445,15 +557,14 @@ void OpenRoomWindow() {
     }
     g_roomWnd = CreateWindowExW(0, L"IceFloeRoom", L"IceFloe - 聊天室",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
-        Dp(780), Dp(520), g_main, nullptr, g_inst, nullptr);
+        Dp(820), Dp(540), g_main, nullptr, g_inst, nullptr);
     if (!g_roomWnd) return;
     ShowWindow(g_roomWnd, SW_SHOW);
     SetForegroundWindow(g_roomWnd);
     AppendRoomLine(L"※ 本聊天室由 IceFloe 提供 · 作者 Cheat_seal（2026届高一（14）班）");
+    AppendRoomLine(L"※ 提示：右键左侧成员 = 无痕禁言 / 以 TA 身份发言 / 无痕改名 / 恢复本名");
     FlushRoomUi();
     // 只有主界面选中的学生进入聊天室
     InviteSelectedToRoom();
     FlushRoomUi();
 }
-
-// ---------------------------------------------------------------------------

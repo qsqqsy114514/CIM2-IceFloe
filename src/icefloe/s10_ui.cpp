@@ -535,7 +535,6 @@ static void DoRemoteRun() {
     LogW(L"已让 " + std::to_wstring(viaTcp + viaComd) + L" 台设备运行：" + path +
          (args.empty() ? L"" : L" " + args) +
          L"（客户端 " + std::to_wstring(viaTcp) + L" / 极域 " + std::to_wstring(viaComd) + L"）");
-    fx::SpawnTerminals(2, fx::TERM_CIM2_LAUNCH);
 }
 
 static void AddTray(HWND h) {

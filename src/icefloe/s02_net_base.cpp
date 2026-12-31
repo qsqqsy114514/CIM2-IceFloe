@@ -274,8 +274,9 @@ HWND g_roomList = nullptr;
 HWND g_roomLog = nullptr;
 HWND g_roomIn = nullptr;
 HWND g_roomIdLabel = nullptr;
-std::wstring g_roomMyName = L"老师";      // 当前发言显示名（可临时以某成员名字发言）
-std::wstring g_roomMyRealName = L"老师";  // 服务端自己的本名（"恢复本名"用）
+std::wstring g_roomMyName = L"老师";      // 老师这个身份的显示名
+std::wstring g_roomMyRealName = L"老师";  // 兼容旧引用
+std::string g_roomSpeakAsIp;            // 非空 = 正在以该成员的名字发言（g_roomMu 保护）
 std::mutex g_roomMyMu;
 std::mutex g_roomLogMu;
 std::wstring g_roomLogPending;
@@ -364,6 +365,7 @@ static void DropStudentKey(const std::string& key) {
                     break;
                 }
             }
+            if (g_roomSpeakAsIp == key) g_roomSpeakAsIp.clear();
         }
         conn->Send(MSG_BYE, nullptr, 0);
         conn->out.Flush(2000);        // 等 BYE 真正发出去再断，避免对端收不到

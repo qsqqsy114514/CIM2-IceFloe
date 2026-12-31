@@ -115,7 +115,11 @@ static void UnregisterClient(const std::string& key, std::shared_ptr<ClientConn>
             if (g_roomMembers[i].ip == key) {
                 std::wstring name = g_roomMembers[i].name;
                 g_roomMembers.erase(g_roomMembers.begin() + i);
-                g_roomLogPending += L"※ " + name + L" 离线，退出了聊天室\r\n";
+                if (g_roomSpeakAsIp == key) g_roomSpeakAsIp.clear();
+                {
+                    std::lock_guard<std::mutex> llk(g_roomLogMu);
+                    g_roomLogPending += L"※ " + name + L" 离线，退出了聊天室\r\n";
+                }
                 if (g_main) PostMessageW(g_main, WM_APP_ROOM, 4, 0);
                 break;
             }
@@ -257,24 +261,8 @@ static void ClientThread(SOCKET s) {
         } else if (type == MSG_ROOM_MSG) {
             HandleRoomIncoming(conn, payload);
         } else if (type == MSG_ROOM_CTRL) {
-            // [u8 3][utf8 名字] = 客户端改自己的聊天室名字
-            if (!payload.empty() && payload[0] == 3) {
-                std::wstring nn = TrimW(Utf8ToWide(payload.substr(1)));
-                if (!nn.empty() && nn.size() <= 24) {
-                    std::wstring old;
-                    bool inRoom = false;
-                    {
-                        std::lock_guard<std::mutex> lk(g_roomMu);
-                        for (auto& m : g_roomMembers)
-                            if (m.ip == conn->ip) { old = m.name; m.name = nn; inRoom = true; break; }
-                    }
-                    if (inRoom) {
-                        AppendRoomLine(L"※ 「" + old + L"」改名为「" + nn + L"」");
-                        BroadcastRoom(1, L"", old + L" 改名为「" + nn + L"」", conn->ip);
-                        if (g_roomWnd) PostMessageW(g_roomWnd, WM_APP_ROOM, 1, 0);
-                    }
-                }
-            }
+            // [u8 3][utf8 名字] = 客户端改自己的聊天室显示名（只改服务端成员表，不播报）
+            HandleRoomRename(conn, payload);
         } else if (type == MSG_CHAT) {
             // 旧协议文本消息，同样按聊天室消息处理
             HandleRoomIncoming(conn, payload);
