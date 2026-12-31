@@ -105,6 +105,7 @@ using namespace cim;
 #define WM_APP_PROC_RES  (WM_APP + 9)
 #define WM_APP_ROOM      (WM_APP + 10)
 #define WM_APP_DEP_REFRESH (WM_APP + 0x31)   // 设置里切换网卡后刷新投递窗口上的本机 IP
+#define WM_APP_SCR_RESEND (WM_APP + 0x33)    // 屏幕窗口：客户端重连后重新下发画质/帧率参数
 #define IDC_BTN_DEPLOY   2005
 #define IDC_BTN_REFRESH  2017
 #define IDC_BTN_ROOM     2012

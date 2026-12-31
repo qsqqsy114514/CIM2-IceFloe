@@ -51,6 +51,13 @@ static bool RegisterClasses() {
     wc.cbSize = sizeof(wc);
     wc.hInstance = g_inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    // 应用图标（资源 ID 1：极地冰山，见 IceFloe/icefloe.ico），所有窗口类共用
+    HICON appBig = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+    HICON appSm = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    wc.hIcon = appBig;
+    wc.hIconSm = appSm;
 
     wc.lpfnWndProc = MainProc;
     wc.lpszClassName = L"IceFloeMain";

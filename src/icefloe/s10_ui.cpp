@@ -545,7 +545,8 @@ static void AddTray(HWND h) {
     nid.uID = 1;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_APP_TRAY;
-    nid.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+    nid.hIcon = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     lstrcpynW(nid.szTip, L"IceFloe 浮冰", 64);
     Shell_NotifyIconW(NIM_ADD, &nid);
 }

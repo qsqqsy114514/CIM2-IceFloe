@@ -1,3 +1,4 @@
 #include <windows.h>
+1 ICON "icefloe.ico"
 1 24 "server.manifest"
 ICEFLOECLIENT RCDATA "build/IceFloeClient.exe"

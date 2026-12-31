@@ -77,6 +77,15 @@ static void RegisterClient(const std::string& key, const std::string& peerIp,
         s.jyOnline = true;
     }
     for (auto& k : staleKeys) ForgetTileSelection(k);
+    // 正在监视该学生时客户端重连（/restart、网络闪断重连）：换到新连接并重发画质参数，
+    // 避免屏幕窗口挂在旧连接上收不到后续参数、一直停在“等待画面”。
+    {
+        std::lock_guard<std::mutex> lk(g_scrMu);
+        if (g_scrWnd && g_scrIp == key) {
+            g_scrConn = conn;
+            PostMessageW(g_scrWnd, WM_APP_SCR_RESEND, 0, 0);
+        }
+    }
     if (g_main) PostMessageW(g_main, WM_APP_REFRESH, 0, 0);
     LogW(L"[上线] " + host + L" (" + Utf8ToWide(key) + L")" +
          (peerIp != key ? (L"  [NAT 对端 " + Utf8ToWide(peerIp) + L"]") : L""));

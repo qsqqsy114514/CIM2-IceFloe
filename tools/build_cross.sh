@@ -34,6 +34,7 @@ echo "[2/4] IceFloe server ..."
 cat > "$OUT/icefloe/embed_server.rc" <<EOF
 #include <windows.h>
 1 24 "$(cygpath -m "$ROOT/IceFloe/server.manifest")"
+1 ICON "$(cygpath -m "$ROOT/IceFloe/icefloe.ico")"
 ICEFLOECLIENT RCDATA "IceFloeClient.exe"
 EOF
 $WINDRES "$OUT/icefloe/embed_server.rc" -O coff -o "$OUT/icefloe/server_res.o"
@@ -50,6 +51,7 @@ echo "[4/4] CIM2 server ..."
 cat > "$OUT/cim2/embed_server.rc" <<EOF
 #include <windows.h>
 1 24 "$(cygpath -m "$ROOT/CIM2/server.manifest")"
+1 ICON "$(cygpath -m "$ROOT/CIM2/cim2.ico")"
 CIM2CLIENT RCDATA "CIM2Client.exe"
 EOF
 $WINDRES "$OUT/cim2/embed_server.rc" -O coff -o "$OUT/cim2/server_res.o"

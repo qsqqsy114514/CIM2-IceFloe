@@ -1271,12 +1271,19 @@ static bool RegisterWindowClasses(HINSTANCE inst) {
         {L"CIM2TutRing", TutRingProc, nullptr},
         {L"CIM2TutCard", TutCardProc, nullptr},
     };
+    // 应用图标（资源 ID 1：黑客终端 >_，见 CIM2/cim2.ico），所有窗口类共用
+    HICON appBig = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+    HICON appSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     for (auto& cd : classes) {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = cd.proc;
         wc.hInstance = inst;
+        wc.hIcon = appBig;
+        wc.hIconSm = appSm;
         wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc.hbrBackground = cd.brush;
         wc.lpszClassName = cd.name;

@@ -66,7 +66,15 @@ void ScreenPresetParams(int& interval, int& quality, int& maxW, int& maxH) {
 }
 
 void SendScreenParams(int interval, int quality, int maxW, int maxH) {
-    auto c = g_scrConn;
+    // 优先按当前监视的 IP 找最新连接：客户端重连（/restart）后 g_scrConn 可能还是旧连接，
+    // 发给旧连接的命令会被丢弃，导致界面看着正常、切换画质却一直不生效。
+    std::string ip;
+    {
+        std::lock_guard<std::mutex> lk(g_scrMu);
+        ip = g_scrIp;
+    }
+    auto c = !ip.empty() ? FindConn(ip) : nullptr;
+    if (!c) c = g_scrConn;
     if (!c) return;
     std::string p;
     PutU32(p, (uint32_t)interval);
@@ -360,6 +368,13 @@ LRESULT CALLBACK ScreenProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
         EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_APP_SCR_RESEND: {
+        // 客户端重连后由 RegisterClient 触发：重新下发当前画质参数，恢复推流
+        int iv, q, mw, mh;
+        ScreenPresetParams(iv, q, mw, mh);
+        SendScreenParams(iv, q, mw, mh);
         return 0;
     }
     case WM_APP_FRAME: {

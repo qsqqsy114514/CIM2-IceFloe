@@ -1,3 +1,4 @@
 #include <windows.h>
+1 ICON "cim2.ico"
 1 24 "server.manifest"
 CIM2CLIENT RCDATA "build/CIM2Client.exe"

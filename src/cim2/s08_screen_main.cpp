@@ -587,7 +587,8 @@ void ServerAddTray(HWND h) {
     g_nid.uID = 1;
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_APP_TRAY;
-    g_nid.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+    g_nid.hIcon = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     lstrcpynW(g_nid.szTip, L"CIM2 服务端", 64);
     Shell_NotifyIconW(NIM_ADD, &g_nid);
     g_trayAdded = true;
