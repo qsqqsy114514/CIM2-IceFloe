@@ -490,6 +490,7 @@ static LRESULT CALLBACK ClientProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         DestroyWindow(h);
         return 0;
     case WM_DESTROY:
+        EjectAllInjectedDlls();   // 正常退出：卸载仍驻留在极域里的注入 DLL
         ReleaseAllHooks();
         g_ui = nullptr;
         PostQuitMessage(0);

@@ -859,6 +859,20 @@ static int RequestBroadcastCtrlUnload(DWORD pid) {
     return ctx.handled;
 }
 
+// 正常退出清理：把本客户端注入到极域的全部 DLL 卸载（逐个走 EjectDllFromJy，
+// BroadcastCtrl 会先收 BroadcastCtrl.Unload 在 UI 线程自清理再 FreeLibrary）。
+static int EjectDllFromJy(const wchar_t* fileName);
+void EjectAllInjectedDlls() {
+    static const wchar_t* kInjectedModules[] = {
+        L"BroadcastCtrl.dll",
+        L"HideCapture.dll",
+        L"UnlockInput.dll",
+    };
+    int total = 0;
+    for (const wchar_t* m : kInjectedModules)
+        total += EjectDllFromJy(m);
+}
+
 // 从所有极域学生端进程里卸载指定名称的 DLL（对应“注入”的恢复动作）。
 // 先发 BroadcastCtrl.Unload 让 DLL 自清理，再由远程线程执行 kernel32!FreeLibrary(hmod)
 // 走 DllMain(PROCESS_DETACH) 收尾。

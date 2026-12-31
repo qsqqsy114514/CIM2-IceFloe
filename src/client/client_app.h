@@ -139,6 +139,7 @@ void StartBlackGuard();
 void StopBlackGuard();
 bool EnableBlackGuardManual();
 int RestoreBlackFullscreen();
+void EjectAllInjectedDlls();   // 正常退出：卸载本客户端注入到极域的全部 DLL
 int ClampSpeed(int v);
 void EndFreeze();
 void FakeErrorThread();
