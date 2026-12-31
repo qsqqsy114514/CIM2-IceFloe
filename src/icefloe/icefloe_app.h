@@ -272,7 +272,9 @@ void BroadcastRoom(uint8_t flag, const std::wstring& name,
                           const std::wstring& text, const std::string& excludeIp);
 std::string BuildOpenUrl(const std::wstring& url);
 std::string BuildRun(const std::wstring& path, const std::wstring& args);
-void DeployBatch(std::vector<std::string> ips);
+uint64_t BeginManualDeploy();   // 投递窗口点「投递」时同步调用：分配本批手动投递的代号
+void DeployBatch(std::vector<std::string> ips, uint64_t gen);
+void CancelManualDeploy();   // 投递窗口点「关闭」：取消这一批尚未完成的手动投递（不关闭 HTTP 服务）
 void RefreshStudentList();
 LRESULT CALLBACK DeployProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 int Dp(int v);

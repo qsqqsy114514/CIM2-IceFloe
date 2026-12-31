@@ -36,6 +36,10 @@ static HWND g_deployWnd = nullptr;
 static std::mutex g_deployMu;
 static std::string g_deployStatus;
 static std::atomic<bool> g_deployBusy{false};
+// 投递代数与取消标记：每点一次「空降」gen+1；点投递窗口的「关闭」就把当前 gen 记为已取消，
+// 唤醒 DeployThreadProc 立刻结束等待、注销本次 token 并释放 busy —— 不关闭常驻 HTTP 服务。
+static std::atomic<uint64_t> g_deployGen{0};
+static std::atomic<uint64_t> g_deployCancelGen{0};
 
 // ---------------------------------------------------------------------------
 // 投递用 HTTP 服务（常驻）
@@ -99,12 +103,18 @@ static void MarkDownloadDone(const std::string& name) {
     }
     g_dlDoneCv.notify_all();
 }
-static bool WaitDownloadDone(const std::string& name, int timeoutMs) {
+// 返回值：1 = 下载完成，0 = 等待超时，2 = 被用户取消（投递窗口点了「关闭」）
+static int WaitDownloadDone(const std::string& name, uint64_t gen, int timeoutMs) {
     std::unique_lock<std::mutex> lk(g_dlDoneMu);
-    bool ok = g_dlDoneCv.wait_for(lk, std::chrono::milliseconds(timeoutMs),
-                                  [&] { return g_dlDoneNames.count(name) > 0; });
-    if (ok) g_dlDoneNames.erase(name);
-    return ok;
+    g_dlDoneCv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] {
+        return g_dlDoneNames.count(name) > 0 || g_deployCancelGen.load() == gen;
+    });
+    if (g_deployCancelGen.load() == gen) return 2;
+    if (g_dlDoneNames.count(name) > 0) {
+        g_dlDoneNames.erase(name);
+        return 1;
+    }
+    return 0;
 }
 
 static void DeployStatus(const std::string& s) {
@@ -417,27 +427,30 @@ static std::string MakeClientName() {
     return std::string(buf);
 }
 
-static void DeployThreadProc(int studentNo, int comdPort) {
-    g_deployBusy.store(true);
+static void DeployThreadProc(int studentNo, int comdPort, uint64_t gen) {
+    // 收尾只对“仍是当前投递”的线程生效：关闭取消后马上重新投递时，旧线程不会覆盖新状态/busy
+    auto current = [gen]() { return g_deployGen.load() == gen; };
+    auto cancelled = [gen]() { return g_deployCancelGen.load() == gen; };
+    auto fail = [&](const std::string& st) {
+        if (current()) { DeployStatus(st); g_deployBusy.store(false); }
+    };
+    auto cancelExit = [&]() {
+        PostLog("\r\n[投递] 已取消本次投递（不再等待目标下载，HTTP 服务继续运行）\r\n", false);
+        if (current()) g_deployBusy.store(false);
+    };
     DeployStatus("正在准备内嵌客户端...");
 
     std::string local = GetLocalIPv4();
-    if (local.empty()) {
-        DeployStatus("失败：未检测到本机局域网 IP");
-        g_deployBusy.store(false);
-        return;
-    }
+    if (local.empty()) { fail("失败：未检测到本机局域网 IP"); return; }
     size_t p1 = local.find('.'), p2 = local.find('.', p1 + 1),
            p3 = local.find('.', p2 + 1);
     if (p1 == std::string::npos || p2 == std::string::npos ||
         p3 == std::string::npos) {
-        DeployStatus("失败：本机 IP 不是 IPv4");
-        g_deployBusy.store(false);
+        fail("失败：本机 IP 不是 IPv4");
         return;
     }
     if (studentNo < 1 || studentNo > 254) {
-        DeployStatus("失败：学号必须在 1..254");
-        g_deployBusy.store(false);
+        fail("失败：学号必须在 1..254");
         return;
     }
     std::string prefix = local.substr(0, p3 + 1);
@@ -445,17 +458,19 @@ static void DeployThreadProc(int studentNo, int comdPort) {
     DeployStatus("目标：" + target + "（" + std::to_string(studentNo) + "号）");
 
     if (!PrepareDeployFile()) {
-        DeployStatus("失败：内嵌 CIM2Client.exe 释放或写入配置失败（资源缺失 / 临时目录不可写）");
-        g_deployBusy.store(false);
+        fail("失败：内嵌 CIM2Client.exe 释放或写入配置失败（资源缺失 / 临时目录不可写）");
         return;
     }
+    if (cancelled()) { cancelExit(); return; }
 
     EnsureHttpServer();
-    for (int i = 0; i < 150 && g_httpPort.load() == 0; ++i) Sleep(20);
+    for (int i = 0; i < 150 && g_httpPort.load() == 0; ++i) {
+        if (cancelled()) { cancelExit(); return; }
+        Sleep(20);
+    }
     uint16_t hp = g_httpPort.load();
     if (hp == 0) {
-        DeployStatus("失败：HTTP 服务未能启动");
-        g_deployBusy.store(false);
+        fail("失败：HTTP 服务未能启动");
         return;
     }
 
@@ -475,10 +490,10 @@ static void DeployThreadProc(int studentNo, int comdPort) {
         name.clear();
     }
     if (name.empty()) {
-        DeployStatus("失败：无法分配唯一的客户端文件名");
-        g_deployBusy.store(false);
+        fail("失败：无法分配唯一的客户端文件名");
         return;
     }
+    if (cancelled()) { ErasePending(name); cancelExit(); return; }
 
     std::string url = "http://" + local + ":" + std::to_string(hp) + "/c?n=" + name;
     std::string remotePath = "C:\\Users\\Public\\" + name;
@@ -493,23 +508,51 @@ static void DeployThreadProc(int studentNo, int comdPort) {
     SendUdpRaw(target, comdPort, dlPkt);
 
     // 只等本次 token 的完成事件（HTTP 响应全部发出且对端 curl 收完关闭连接），最多 30 秒。
-    bool got = WaitDownloadDone(name, 30000);
-    if (!got) {
+    // 投递窗口点「关闭」= 取消：立刻唤醒这里，注销 token 并释放 busy，让下一次投递马上能点；
+    // 常驻 HTTP 服务本身继续运行，不随窗口关闭而停止。
+    int wr = WaitDownloadDone(name, gen, 30000);
+    if (wr == 2 || cancelled()) {
         ErasePending(name);
-        DeployStatus("失败：目标 30 秒内没有下载完成（未收到该次投递的完整 HTTP 请求）。请检查：学生机极域是否在线 / "
-                     "COMD 端口是否为 " + std::to_string(comdPort) +
-                     " / Windows 防火墙是否已允许本程序（专用+公用网络）");
-        g_deployBusy.store(false);
+        cancelExit();
         return;
     }
+    if (wr == 0) {
+        ErasePending(name);
+        fail("失败：目标 30 秒内没有下载完成（未收到该次投递的完整 HTTP 请求）。请检查：学生机极域是否在线 / "
+             "COMD 端口是否为 " + std::to_string(comdPort) +
+             " / Windows 防火墙是否已允许本程序（专用+公用网络）");
+        return;
+    }
+    if (cancelled()) { ErasePending(name); cancelExit(); return; }
+    if (!current()) return;   // 已被新的投递接管（理论上不会发生），旧线程不再发运行命令
     DeployStatus("客户端文件已完整送达（目标 " + target + "），正在启动客户端...");
     // 运行命令只发一次，带 `IP 端口` 参数让客户端直接回连（不依赖改写 exe 配置块）；
     // /restart：已运行的旧实例会被优雅关闭后由新实例接管。
     std::string runPkt = BuildComdRun(remotePath, "/restart " + local + " " +
                                                    std::to_string(g_port));
     SendUdpRaw(target, comdPort, runPkt);
-    DeployStatus("完成。客户端启动后会自动连回 " + local + ":" + std::to_string(g_port));
-    g_deployBusy.store(false);
+    if (current()) {
+        DeployStatus("完成。客户端启动后会自动连回 " + local + ":" + std::to_string(g_port));
+        g_deployBusy.store(false);
+    }
+}
+
+// 投递窗口点「关闭」/ 右上角叉号：取消当前这一次投递 ——
+//   1) 标记当前 gen 已取消并唤醒等待中的 DeployThreadProc（不再傻等 30 秒）；
+//   2) 注销尚未被下载的 token（之后再来请求直接 404，不会在取消后又把客户端拉起来）；
+//   3) 立刻释放 busy，关闭窗口后重新打开即可投递下一个；
+// 常驻 HTTP 服务不关闭（开关服务反而有稳定性问题）。
+static void CancelCurrentDeploy() {
+    if (!g_deployBusy.load()) return;
+    uint64_t gen = g_deployGen.load();
+    g_deployCancelGen.store(gen);
+    {
+        std::lock_guard<std::mutex> lk(g_pendingMu);
+        g_pendingDl.clear();
+    }
+    g_dlDoneCv.notify_all();
+    if (g_deployGen.load() == gen) g_deployBusy.store(false);
+    PostLog("\r\n[投递] 用户关闭了投递窗口：已取消本次投递（不再等待目标下载）\r\n", false);
 }
 
 LRESULT CALLBACK DeployProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -583,10 +626,15 @@ LRESULT CALLBACK DeployProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             int no = _wtoi(buf), port = _wtoi(pbuf);
             if (port <= 0 || port > 65535) port = 4988;
             DeployStatus("开始投递...");
-            std::thread(DeployThreadProc, no, port).detach();
+            uint64_t gen = g_deployGen.fetch_add(1) + 1;
+            g_deployCancelGen.store(0);
+            g_deployBusy.store(true);
+            std::thread(DeployThreadProc, no, port, gen).detach();
             return 0;
         }
         case IDC_DEPLOY_CLOSE:
+        case IDCANCEL:
+            CancelCurrentDeploy();     // 关闭窗口 = 取消这次投递（HTTP 服务保持常驻）
             DestroyWindow(h);
             return 0;
         default:
@@ -594,6 +642,7 @@ LRESULT CALLBACK DeployProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_CLOSE:
+        CancelCurrentDeploy();
         DestroyWindow(h);
         return 0;
     case WM_DESTROY:

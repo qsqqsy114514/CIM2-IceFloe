@@ -158,7 +158,8 @@ LRESULT CALLBACK DeployProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (!no.empty()) g_depLastNo = no;
             LogW(L"[投递] 目标 " + Utf8ToWide(ip) + L"（本机 IP " + Utf8ToWide(GetLocalIPv4()) +
                  L"），开始投递客户端…");
-            std::thread(DeployBatch, std::vector<std::string>{ip}).detach();
+            uint64_t gen = BeginManualDeploy();
+            std::thread(DeployBatch, std::vector<std::string>{ip}, gen).detach();
             std::wstring st = L"已开始投递到 " + Utf8ToWide(ip) + L"，进度见主界面日志。";
             SetDlgItemTextW(h, IDC_DEP_STATUS, st.c_str());
             return 0;
@@ -171,18 +172,21 @@ LRESULT CALLBACK DeployProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             LogW(L"[投递] 批量投递给选中的 " + std::to_wstring(ips.size()) + L" 台学生…");
-            std::thread(DeployBatch, ips).detach();
+            uint64_t gen = BeginManualDeploy();
+            std::thread(DeployBatch, ips, gen).detach();
             std::wstring st = L"已开始投递给选中的 " + std::to_wstring(ips.size()) + L" 台学生，进度见主界面日志。";
             SetDlgItemTextW(h, IDC_DEP_STATUS, st.c_str());
             return 0;
         }
         if (id == IDCANCEL) {
+            CancelManualDeploy();   // 关闭投递窗口 = 取消这次投递（HTTP 服务保持常驻）
             DestroyWindow(h);
             return 0;
         }
         break;
     }
     case WM_CLOSE:
+        CancelManualDeploy();
         DestroyWindow(h);
         return 0;
     case WM_DESTROY:

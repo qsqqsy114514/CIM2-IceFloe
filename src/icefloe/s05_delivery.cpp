@@ -104,6 +104,10 @@ static bool RegisterPending(const std::string& name, const std::string& runIp) {
     g_pendingDl[name] = PendingDownload{ runIp, {}, now };
     return true;
 }
+static void ErasePending(const std::string& name) {
+    std::lock_guard<std::mutex> lk(g_pendingMu);
+    g_pendingDl.erase(name);
+}
 static bool LookupPending(const std::string& name) {
     std::lock_guard<std::mutex> lk(g_pendingMu);
     ULONGLONG now = GetTickCount64();
@@ -414,17 +418,46 @@ static std::string BuildDlPkt(const std::string& url, const std::wstring& remote
     return BuildRun(L"curl.exe", args);
 }
 
+// 手动投递（投递窗口）取消控制：窗口点「关闭」= 取消这一批尚未完成的手动投递。
+// 仅注销本批的待下载登记（之后的请求 404、已在进行中的下载完成后也不再下发运行指令），
+// 不改动常驻 HTTP 服务，也不影响之后的投递。
+static std::mutex g_manualMu;
+static std::vector<std::string> g_manualPending;
+static std::atomic<uint64_t> g_manualGen{0};
+static std::atomic<uint64_t> g_manualCancelGen{0};
+
+// 由投递窗口在点击「投递」时同步调用（先于工作线程启动），保证紧接着点「关闭」也能取消到这一批
+uint64_t BeginManualDeploy() {
+    g_manualCancelGen.store(0);
+    return g_manualGen.fetch_add(1) + 1;
+}
+
 // 手动投递到指定 IP：每台只发一次下载命令。调用返回仅代表“下载指令已发出”，
 // 真正的完成确认与运行命令由 HTTP 服务端在下载完成那一刻完成。
-void DeployBatch(std::vector<std::string> ips) {
+void DeployBatch(std::vector<std::string> ips, uint64_t gen) {
     if (ips.empty()) return;
     if (g_deployBusy.exchange(true)) { Log("上一次投递还没结束，请稍候再试。"); return; }
+    auto cancelled = [gen]() { return g_manualCancelGen.load() == gen; };
+    {
+        std::lock_guard<std::mutex> lk(g_manualMu);
+        g_manualPending.clear();
+    }
+    if (cancelled()) { g_deployBusy.store(false); return; }
     if (WaitHttpReady()) {
         std::string local = GetLocalIPv4();
         int ok = 0;
         for (auto& ip : ips) {
+            if (cancelled()) break;   // 窗口已点「关闭」：本批剩余目标不再下发
             std::string name = AllocPendingName(ip);
             if (name.empty()) { Log("投递失败：无法分配唯一的客户端文件名。"); continue; }
+            {
+                std::lock_guard<std::mutex> lk(g_manualMu);
+                if (cancelled()) {        // 刚分配完就点了关闭：立刻撤销这个登记
+                    ErasePending(name);
+                    break;
+                }
+                g_manualPending.push_back(name);
+            }
             std::string url = "http://" + local + ":" + std::to_string(g_httpPort.load()) +
                               "/c?n=" + name;
             std::string pkt = BuildDlPkt(url, RemotePathOf(name));
@@ -432,11 +465,32 @@ void DeployBatch(std::vector<std::string> ips) {
             SendComd(ip, pkt);
             ++ok;
         }
-        LogW(L"[投递] 已向 " + std::to_wstring(ok) + L"/" + std::to_wstring(ips.size()) +
-             L" 台学生单播下载指令（下载地址 http://" + Utf8ToWide(local) + L":" +
-             std::to_wstring(g_httpPort.load()) + L"/c）；服务端检测到下载完成后会立刻下发运行指令");
+        if (cancelled()) {
+            LogW(L"[投递] 投递窗口已关闭：本次取消，不再向剩余目标下发；已登记的未下载项已注销，HTTP 服务继续运行");
+        } else {
+            LogW(L"[投递] 已向 " + std::to_wstring(ok) + L"/" + std::to_wstring(ips.size()) +
+                 L" 台学生单播下载指令（下载地址 http://" + Utf8ToWide(local) + L":" +
+                 std::to_wstring(g_httpPort.load()) + L"/c）；服务端检测到下载完成后会立刻下发运行指令");
+        }
     }
     g_deployBusy.store(false);
+}
+
+// 投递窗口点「关闭」/ 右上角叉号：取消这一批手动投递 ——
+// 注销尚未被下载的登记（之后 curl 再来直接 404；已在传输中的连接即使完成，认领运行目标时
+// 也因登记已失效而跳过，不会把客户端拉起来），让下一轮投递不受影响；HTTP 服务保持常驻。
+void CancelManualDeploy() {
+    uint64_t gen = g_manualGen.load();
+    if (gen != 0) g_manualCancelGen.store(gen);
+    std::lock_guard<std::mutex> lk(g_manualMu);
+    if (g_manualPending.empty()) return;
+    {
+        std::lock_guard<std::mutex> plk(g_pendingMu);
+        for (auto& n : g_manualPending) g_pendingDl.erase(n);
+    }
+    LogW(L"[投递] 用户关闭了投递窗口：已取消本次手动投递，注销 " +
+         std::to_wstring(g_manualPending.size()) + L" 个尚未下载的登记（HTTP 服务继续运行）");
+    g_manualPending.clear();
 }
 
 // 向 224.50.50.42 组播群发一次下载指令；哪个学生机下载完成，服务端就单播给哪个。
