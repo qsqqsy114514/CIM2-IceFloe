@@ -258,6 +258,120 @@ static bool UnlockKbDriver() {
     return ok != FALSE;
 }
 
+// 极域 TDKeybd 驱动级重新加锁：IOCTL 0x220000 + bEnable=FALSE（与解锁相反）。
+static bool LockKbDriver() {
+    HANDLE h = CreateFileW(L"\\\\.\\TDKeybd", GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BOOL enable = FALSE;
+    DWORD ret = 0;
+    BOOL ok = DeviceIoControl(h, 0x220000, &enable, sizeof(enable),
+                              nullptr, 0, &ret, nullptr);
+    CloseHandle(h);
+    return ok != FALSE;
+}
+
+// ---------------------------------------------------------------------------
+// 脱控“恢复”辅助：快照 / 还原目录（%ProgramData%\IceFloe\restore）
+// 每个脱控动作在生效前先把会被改动的系统状态记下来，对应的恢复动作按快照回滚。
+// ---------------------------------------------------------------------------
+static std::wstring RestoreDir() {
+    return ProgramDataDir() + L"\\IceFloe\\restore";
+}
+static std::wstring RestoreFilePath(const wchar_t* name) {
+    return RestoreDir() + L"\\" + name;
+}
+static void EnsureRestoreDir() {
+    CreateDirectoryW((ProgramDataDir() + L"\\IceFloe").c_str(), nullptr);
+    CreateDirectoryW(RestoreDir().c_str(), nullptr);
+}
+
+static bool BackupHosts() {
+    EnsureRestoreDir();
+    std::wstring bak = RestoreFilePath(L"hosts.bak");
+    DeleteFileW(bak.c_str());
+    return CopyFileW(L"C:\\Windows\\System32\\drivers\\etc\\hosts", bak.c_str(), FALSE) != FALSE;
+}
+static bool RestoreHostsBackup() {
+    std::wstring bak = RestoreFilePath(L"hosts.bak");
+    if (GetFileAttributesW(bak.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    const wchar_t* hosts = L"C:\\Windows\\System32\\drivers\\etc\\hosts";
+    SetFileAttributesW(hosts, FILE_ATTRIBUTE_NORMAL);
+    return CopyFileW(bak.c_str(), hosts, FALSE) != FALSE;
+}
+
+// 记录服务的原始启动类型（禁用/停止前调用），恢复时按快照还原
+static bool SaveServiceStartType(const wchar_t* name) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    bool ok = false;
+    SC_HANDLE svc = OpenServiceW(scm, name, SERVICE_QUERY_CONFIG);
+    if (svc) {
+        DWORD need = 0;
+        QueryServiceConfigW(svc, nullptr, 0, &need);
+        if (need > 0) {
+            std::vector<BYTE> buf(need);
+            auto cfg = (LPQUERY_SERVICE_CONFIGW)buf.data();
+            if (QueryServiceConfigW(svc, cfg, need, &need)) {
+                EnsureRestoreDir();
+                std::wstring path = RestoreFilePath((std::wstring(L"svc_") + name + L".dword").c_str());
+                HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                       CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (f != INVALID_HANDLE_VALUE) {
+                    DWORD v = cfg->dwStartType, w = 0;
+                    ok = WriteFile(f, &v, sizeof(v), &w, nullptr) && w == sizeof(v);
+                    CloseHandle(f);
+                }
+            }
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return ok;
+}
+
+// 恢复服务：启动类型还原为快照（缺省 SERVICE_AUTO_START）并启动
+static bool RestoreServiceConfig(const wchar_t* name) {
+    DWORD startType = SERVICE_AUTO_START;
+    std::wstring path = RestoreFilePath((std::wstring(L"svc_") + name + L".dword").c_str());
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD v = 0, rd = 0;
+        if (ReadFile(f, &v, sizeof(v), &rd, nullptr) && rd == sizeof(v) && v <= 4)
+            startType = v;
+        CloseHandle(f);
+    }
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    bool changed = false, started = false;
+    SC_HANDLE svc = OpenServiceW(scm, name,
+        SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_QUERY_STATUS);
+    if (svc) {
+        changed = ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, startType, SERVICE_NO_CHANGE,
+                                       nullptr, nullptr, nullptr, nullptr, nullptr,
+                                       nullptr, nullptr) != FALSE;
+        if (StartServiceW(svc, 0, nullptr)) {
+            started = true;
+        } else {
+            DWORD e = GetLastError();
+            if (e == ERROR_SERVICE_ALREADY_RUNNING) started = true;
+        }
+        if (started) {
+            SERVICE_STATUS st{};
+            for (int i = 0; i < 30; ++i) {
+                if (!QueryServiceStatus(svc, &st) || st.dwCurrentState == SERVICE_RUNNING)
+                    break;
+                if (st.dwCurrentState == SERVICE_STOPPED) break;
+                Sleep(100);
+            }
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return changed || started;
+}
+
 // ---------------------------------------------------------------------------
 // 解禁应用：清理极域设置的系统级限制（移植自 MythwareToolkit
 // UnlockSystemPrograms）：组策略归零 / IFEO 劫持清除 / USB 存储解禁 /
@@ -288,14 +402,63 @@ static bool PolicyDelete(HKEY root, const wchar_t* sub, const wchar_t* name) {
     return ok;
 }
 
+struct PolicyRegItem { HKEY root; const wchar_t* sub; const wchar_t* name; };
+
+// 解禁应用会改动的注册表项（解禁逻辑与快照/回滚共用同一份清单）
+static const PolicyRegItem kPolZeros[] = {
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Policies\\Microsoft\\Windows\\System", L"DisableCMD"},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", L"DisableRegistryTools"},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", L"DisableTaskMgr"},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", L"DisableLockWorkstation"},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", L"DisableChangePassword"},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", L"DisableSwitchUserOption"},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"NoRun"},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"RestrictRun"},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"NoLogOff"},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"StartMenuLogOff"},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"NoTrayContextMenu"},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"Hidden"},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"NoFolderOptions"},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Policies\\Microsoft\\MMC", L"RestrictToPermittedSnapins"},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\3", L"1803"},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\3", L"2200"},
+};
+static const wchar_t* const kUsbStorSubs[] = {
+    L"SYSTEM\\CurrentControlSet\\Services\\usbstor",
+    L"SYSTEM\\ControlSet001\\Services\\usbstor",
+    L"SYSTEM\\ControlSet002\\Services\\usbstor",
+    L"SYSTEM\\ControlSet003\\Services\\usbstor" };
+static const wchar_t* const kIfeoExes[] = {
+    L"taskkill.exe", L"ntsd.exe", L"tasklist.exe", L"sethc.exe", L"sidebar.exe",
+    L"Chess.exe", L"FreeCell.exe", L"Hearts.exe", L"Minesweeper.exe",
+    L"PurblePlace.exe", L"Mahjong.exe", L"SpiderSolitaire.exe",
+    L"bckgzm.exe", L"chkrzm.exe", L"shvlzm.exe", L"Solitaire.exe",
+    L"winmine.exe", L"Magnify.exe", L"QQPCTray.exe" };
+static const PolicyRegItem kPolDels[] = {
+    {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Google\\Chrome", L"AllowDinosaurEasterEgg"},
+    {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Google\\Chrome", L"DownloadRestrictions"},
+    {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Google\\Chrome", L"SaveAs"},
+    {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Google\\Chrome", L"DeveloperToolsAvailability"},
+    {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Edge", L"AllowSurfGame"},
+    {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Edge", L"WebWidgetAllowed"},
+    {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Edge", L"DownloadRestrictions"},
+    {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Edge", L"SaveAs"},
+    {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Edge", L"DeveloperToolsAvailability"},
+    {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Mozilla\\Firefox", L"DisableDownloads"},
+    {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Mozilla\\Firefox", L"BlockAboutDownloads"},
+    {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Mozilla\\Firefox", L"DeveloperToolsAvailability"},
+    {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"AllowMultipleTSSessions"},
+    {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", L"HideFastUserSwitching"},
+    {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\WindowsStore", L"RemoveWindowsStore"},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Policies\\Microsoft\\Internet Explorer\\Restrictions", L"NoBrowserSaveAs"},
+    {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", L"ShowTaskViewButton"},
+};
+static const wchar_t* const kKeyboardLayoutKey =
+    L"SYSTEM\\CurrentControlSet\\Control\\Keyboard Layout";
+
 static bool UsbstorEnable() {
-    static const wchar_t* sets[] = {
-        L"SYSTEM\\CurrentControlSet\\Services\\usbstor",
-        L"SYSTEM\\ControlSet001\\Services\\usbstor",
-        L"SYSTEM\\ControlSet002\\Services\\usbstor",
-        L"SYSTEM\\ControlSet003\\Services\\usbstor" };
     bool changed = false;
-    for (const wchar_t* sub : sets) {
+    for (const wchar_t* sub : kUsbStorSubs) {
         HKEY k = nullptr;
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub, 0,
                           KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_32KEY,
@@ -327,73 +490,164 @@ static bool IfeoRemoveDebugger(const wchar_t* exe) {
     return changed;
 }
 
+static bool SaveAppsSnapshot();
+
 static int UnlockAppsPolicies() {
     int n = 0;
-    struct Item { HKEY root; const wchar_t* sub; const wchar_t* name; };
-    static const Item zeros[] = {
-        {HKEY_CURRENT_USER, L"SOFTWARE\\Policies\\Microsoft\\Windows\\System", L"DisableCMD"},
-        {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", L"DisableRegistryTools"},
-        {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", L"DisableTaskMgr"},
-        {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", L"DisableLockWorkstation"},
-        {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", L"DisableChangePassword"},
-        {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", L"DisableSwitchUserOption"},
-        {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"NoRun"},
-        {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"RestrictRun"},
-        {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"NoLogOff"},
-        {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"StartMenuLogOff"},
-        {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"NoTrayContextMenu"},
-        {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"Hidden"},
-        {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"NoFolderOptions"},
-        {HKEY_CURRENT_USER, L"SOFTWARE\\Policies\\Microsoft\\MMC", L"RestrictToPermittedSnapins"},
-        {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\3", L"1803"},
-        {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\3", L"2200"},
-    };
-    for (const Item& it : zeros)
+    SaveAppsSnapshot();   // 解禁前先快照，供“恢复系统限制”回滚
+    for (const PolicyRegItem& it : kPolZeros)
         if (PolicyDwordToZero(it.root, it.sub, it.name)) ++n;
 
     if (UsbstorEnable()) ++n;
 
-    static const wchar_t* ifeo[] = {
-        L"taskkill.exe", L"ntsd.exe", L"tasklist.exe", L"sethc.exe", L"sidebar.exe",
-        L"Chess.exe", L"FreeCell.exe", L"Hearts.exe", L"Minesweeper.exe",
-        L"PurblePlace.exe", L"Mahjong.exe", L"SpiderSolitaire.exe",
-        L"bckgzm.exe", L"chkrzm.exe", L"shvlzm.exe", L"Solitaire.exe",
-        L"winmine.exe", L"Magnify.exe", L"QQPCTray.exe" };
-    for (const wchar_t* exe : ifeo)
+    for (const wchar_t* exe : kIfeoExes)
         if (IfeoRemoveDebugger(exe)) ++n;
 
-    static const Item dels[] = {
-        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Google\\Chrome", L"AllowDinosaurEasterEgg"},
-        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Google\\Chrome", L"DownloadRestrictions"},
-        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Google\\Chrome", L"SaveAs"},
-        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Google\\Chrome", L"DeveloperToolsAvailability"},
-        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Edge", L"AllowSurfGame"},
-        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Edge", L"WebWidgetAllowed"},
-        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Edge", L"DownloadRestrictions"},
-        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Edge", L"SaveAs"},
-        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Edge", L"DeveloperToolsAvailability"},
-        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Mozilla\\Firefox", L"DisableDownloads"},
-        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Mozilla\\Firefox", L"BlockAboutDownloads"},
-        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Mozilla\\Firefox", L"DeveloperToolsAvailability"},
-        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", L"AllowMultipleTSSessions"},
-        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", L"HideFastUserSwitching"},
-        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\WindowsStore", L"RemoveWindowsStore"},
-        {HKEY_CURRENT_USER, L"SOFTWARE\\Policies\\Microsoft\\Internet Explorer\\Restrictions", L"NoBrowserSaveAs"},
-        {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", L"ShowTaskViewButton"},
-    };
-    for (const Item& it : dels)
+    for (const PolicyRegItem& it : kPolDels)
         if (PolicyDelete(it.root, it.sub, it.name)) ++n;
 
     {
         HKEY k = nullptr;
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-                          L"SYSTEM\\CurrentControlSet\\Control\\Keyboard Layout", 0,
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kKeyboardLayoutKey, 0,
                           KEY_SET_VALUE | KEY_WOW64_32KEY, &k) == ERROR_SUCCESS) {
             if (RegDeleteValueW(k, L"Scancode Map") == ERROR_SUCCESS) ++n;
             RegCloseKey(k);
         }
     }
     if (RestoreHosts()) ++n;
+    return n;
+}
+
+// ---- 解禁快照：把 kPolZeros/kUsbStorSubs/kIfeoExes/kPolDels/Scancode Map 涉及的
+//      每个注册表值的原始状态（存在与否、类型、数据）序列化到文件 ----
+static void SnapAppendU32(std::string& s, uint32_t v) {
+    for (int i = 0; i < 4; ++i) s.push_back((char)((v >> (8 * i)) & 0xFF));
+}
+static void SnapAppendWStr(std::string& s, const wchar_t* w) {
+    uint32_t bytes = (uint32_t)(wcslen(w) * sizeof(wchar_t));
+    SnapAppendU32(s, bytes);
+    s.append((const char*)w, bytes);
+}
+static bool SnapReadU32(const std::string& s, size_t& off, uint32_t& v) {
+    if (off + 4 > s.size()) return false;
+    v = 0;
+    for (int i = 0; i < 4; ++i) v |= (uint32_t)(uint8_t)s[off + i] << (8 * i);
+    off += 4;
+    return true;
+}
+static bool SnapReadWStr(const std::string& s, size_t& off, std::wstring& w) {
+    uint32_t bytes = 0;
+    if (!SnapReadU32(s, off, bytes) || off + bytes > s.size() || (bytes % sizeof(wchar_t)) != 0)
+        return false;
+    w.assign((const wchar_t*)(s.data() + off), bytes / sizeof(wchar_t));
+    off += bytes;
+    return true;
+}
+static void SnapshotRegValue(std::string& blob, HKEY root, const wchar_t* sub,
+                             const wchar_t* name, bool wow64) {
+    blob.push_back((char)(root == HKEY_CURRENT_USER ? 1 : 0));
+    blob.push_back((char)(wow64 ? 1 : 0));
+    SnapAppendWStr(blob, sub);
+    SnapAppendWStr(blob, name);
+    HKEY k = nullptr;
+    DWORD type = 0, size = 0;
+    std::vector<BYTE> data;
+    bool exists = false;
+    if (RegOpenKeyExW(root, sub, 0,
+                      KEY_QUERY_VALUE | (wow64 ? KEY_WOW64_64KEY : KEY_WOW64_32KEY),
+                      &k) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(k, name, nullptr, &type, nullptr, &size) == ERROR_SUCCESS) {
+            data.resize(size ? size : 1);
+            if (RegQueryValueExW(k, name, nullptr, &type, data.data(), &size) == ERROR_SUCCESS)
+                exists = true;
+        }
+        RegCloseKey(k);
+    }
+    blob.push_back(exists ? 1 : 0);
+    SnapAppendU32(blob, exists ? type : 0);
+    SnapAppendU32(blob, exists ? size : 0);
+    if (exists && size) blob.append((const char*)data.data(), size);
+}
+
+static bool SaveAppsSnapshot() {
+    std::string blob;
+    for (const PolicyRegItem& it : kPolZeros)
+        SnapshotRegValue(blob, it.root, it.sub, it.name, false);
+    for (const wchar_t* sub : kUsbStorSubs)
+        SnapshotRegValue(blob, HKEY_LOCAL_MACHINE, sub, L"Start", false);
+    for (const wchar_t* exe : kIfeoExes) {
+        std::wstring sub = std::wstring(L"SOFTWARE\\Microsoft\\Windows NT\\"
+                                        L"CurrentVersion\\Image File Execution Options\\") + exe;
+        SnapshotRegValue(blob, HKEY_LOCAL_MACHINE, sub.c_str(), L"debugger", true);
+        SnapshotRegValue(blob, HKEY_LOCAL_MACHINE, sub.c_str(), L"debugger", false);
+    }
+    for (const PolicyRegItem& it : kPolDels)
+        SnapshotRegValue(blob, it.root, it.sub, it.name, false);
+    SnapshotRegValue(blob, HKEY_LOCAL_MACHINE, kKeyboardLayoutKey, L"Scancode Map", false);
+
+    EnsureRestoreDir();
+    std::wstring path = RestoreFilePath(L"apps_policies.bin");
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD wrote = 0;
+    BOOL ok = WriteFile(f, blob.data(), (DWORD)blob.size(), &wrote, nullptr);
+    CloseHandle(f);
+    BackupHosts();
+    return ok && wrote == blob.size();
+}
+
+// 按快照回滚系统限制：返回还原的项数；-1 = 没有快照（未执行过解禁）
+static int RestoreAppsSnapshot() {
+    std::wstring path = RestoreFilePath(L"apps_policies.bin");
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return -1;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 16 * 1024 * 1024) {
+        CloseHandle(f);
+        return -1;
+    }
+    std::string blob;
+    blob.resize((size_t)sz.QuadPart);
+    DWORD rd = 0;
+    BOOL ok = ReadFile(f, &blob[0], (DWORD)blob.size(), &rd, nullptr);
+    CloseHandle(f);
+    if (!ok || rd != blob.size()) return -1;
+
+    size_t off = 0;
+    int n = 0;
+    while (off + 2 <= blob.size()) {
+        int rootKind = (uint8_t)blob[off++];
+        int samKind = (uint8_t)blob[off++];
+        std::wstring sub, name;
+        if (!SnapReadWStr(blob, off, sub) || !SnapReadWStr(blob, off, name)) break;
+        if (off >= blob.size()) break;
+        bool exists = blob[off++] != 0;
+        uint32_t type = 0, size = 0;
+        if (!SnapReadU32(blob, off, type) || !SnapReadU32(blob, off, size)) break;
+        if (off + size > blob.size()) break;
+        const BYTE* data = (const BYTE*)blob.data() + off;
+        off += size;
+
+        HKEY root = rootKind ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE;
+        REGSAM sam = samKind ? KEY_WOW64_64KEY : KEY_WOW64_32KEY;
+        if (exists) {
+            HKEY k = nullptr;
+            if (RegCreateKeyExW(root, sub.c_str(), 0, nullptr, 0,
+                                KEY_SET_VALUE | sam, nullptr, &k, nullptr) == ERROR_SUCCESS) {
+                if (RegSetValueExW(k, name.c_str(), 0, type, data, size) == ERROR_SUCCESS) ++n;
+                RegCloseKey(k);
+            }
+        } else {
+            HKEY k = nullptr;
+            if (RegOpenKeyExW(root, sub.c_str(), 0, KEY_SET_VALUE | sam, &k) == ERROR_SUCCESS) {
+                if (RegDeleteValueW(k, name.c_str()) == ERROR_SUCCESS) ++n;
+                RegCloseKey(k);
+            }
+        }
+    }
+    if (RestoreHostsBackup()) ++n;
     return n;
 }
 
@@ -581,6 +835,79 @@ int InjectDllIntoJy(const wchar_t* resName, const wchar_t* fileName) {
     return injected;
 }
 
+// 卸载前先发注册消息 BroadcastCtrl.Unload，让 DLL 在自己的 UI 线程里完成清理
+// （停线程/摘钩子/还原窗口与子类化，返回 0x1234）。Esc 被低级键盘钩子触发过之后
+// user32 会 pin 住钩子模块，仅靠 FreeLibrary 可能不会走 DllMain(PROCESS_DETACH)。
+struct BC_UNLOAD_CTX { DWORD pid; UINT msg; int handled; };
+static BOOL CALLBACK BcUnloadEnumProc(HWND h, LPARAM lp) {
+    BC_UNLOAD_CTX* c = (BC_UNLOAD_CTX*)lp;
+    DWORD wpid = 0;
+    GetWindowThreadProcessId(h, &wpid);
+    if (wpid != c->pid) return TRUE;
+    DWORD_PTR res = 0;
+    if (SendMessageTimeoutW(h, c->msg, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1500, &res) && res == 0x1234)
+        ++c->handled;
+    return TRUE;
+}
+static int RequestBroadcastCtrlUnload(DWORD pid) {
+    UINT msg = RegisterWindowMessageW(L"BroadcastCtrl.Unload");
+    if (!msg) return 0;
+    BC_UNLOAD_CTX ctx = { pid, msg, 0 };
+    EnumWindows(BcUnloadEnumProc, (LPARAM)&ctx);
+    return ctx.handled;
+}
+
+// 从所有极域学生端进程里卸载指定名称的 DLL（对应“注入”的恢复动作）。
+// 先发 BroadcastCtrl.Unload 让 DLL 自清理，再由远程线程执行 kernel32!FreeLibrary(hmod)
+// 走 DllMain(PROCESS_DETACH) 收尾。
+static int EjectDllFromJy(const wchar_t* fileName) {
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    auto freeLib = (LPTHREAD_START_ROUTINE)GetProcAddress(k32, "FreeLibrary");
+    if (!freeLib) return 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    int ejected = 0;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(ExeBaseName(pe.szExeFile), L"StudentMain.exe") != 0) continue;
+            if (!TargetHasModule(pe.th32ProcessID, fileName)) continue;
+            HMODULE hmod = nullptr;
+            HANDLE ms = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32,
+                                                 pe.th32ProcessID);
+            if (ms == INVALID_HANDLE_VALUE) continue;
+            MODULEENTRY32W me{};
+            me.dwSize = sizeof(me);
+            if (Module32FirstW(ms, &me)) {
+                do {
+                    if (_wcsicmp(me.szModule, fileName) == 0) {
+                        hmod = (HMODULE)me.modBaseAddr;
+                        break;
+                    }
+                } while (Module32NextW(ms, &me));
+            }
+            CloseHandle(ms);
+            if (!hmod) continue;
+            if (_wcsicmp(fileName, L"BroadcastCtrl.dll") == 0)
+                RequestBroadcastCtrlUnload(pe.th32ProcessID);   // 先让 DLL 在 UI 线程里自行清理
+            HANDLE p = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
+                                   PROCESS_VM_OPERATION | PROCESS_VM_WRITE,
+                                   FALSE, pe.th32ProcessID);
+            if (!p) continue;
+            HANDLE th = CreateRemoteThread(p, nullptr, 0, freeLib, (LPVOID)hmod, 0, nullptr);
+            if (th) {
+                WaitForSingleObject(th, 5000);
+                CloseHandle(th);
+                ++ejected;
+            }
+            CloseHandle(p);
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return ejected;
+}
+
 // ---------------------------------------------------------------------------
 // 提权执行：网络解禁的动作全部是管理员级
 // （\\.\TDNetFilter 设备、SERVICE_CHANGE_CONFIG、HKLM 写入、hosts 替换），
@@ -640,6 +967,8 @@ static bool StopServiceSoft(const wchar_t* name) {
 // 由提权子进程（--jy-net-unlock）调用，也供已提权的客户端直接调用。
 int RunNetworkUnlockCore() {
     int done = 0;
+    SaveServiceStartType(L"TDNetFilter");          // 快照：恢复网络限制时还原
+    BackupHosts();                                 // 快照：恢复网络限制时还原
     KillJyHelpers();                               // 先解开守护进程对设备的占用
     if (SendNetFilterStopCmd()) ++done;            // 驱动层：关闭整网过滤
     if (RemoveJyLsp()) ++done;                     // HTTP 层：摘极域 Winsock LSP
@@ -653,6 +982,7 @@ void RunEscapeAsync(uint8_t action) {
     std::thread([action] {
         switch (action) {
         case ESC_USB_UNLOCK: {
+            SaveServiceStartType(L"TDFileFilter");   // 快照：恢复 U 盘限制时还原启动类型
             bool soft = UnlockUsbFilter();
             bool hard = StopServiceHard(L"TDFileFilter");
             if (soft || hard)
@@ -736,9 +1066,18 @@ void RunEscapeAsync(uint8_t action) {
             break;
         }
         case ESC_UNLOCK_STOP: {
+            // 恢复键鼠锁定：停止本机自挂钩解锁 + 卸载 UnlockInput.dll + 驱动回锁
             if (g_ui) PostMessageW(g_ui, WM_APP_UNLOCK_INPUT, 0, 0);
+            int n = EjectDllFromJy(L"UnlockInput.dll");
+            bool drv = LockKbDriver();
 #ifndef ICEFLOE_CLIENT
-            NotifyFriendly(L"键鼠锁定已经恢复。", L"小提示");
+            if (n > 0 || drv)
+                NotifyFriendly(L"键鼠锁定已经恢复：自挂钩解锁已停止，UnlockInput 已卸载，"
+                               L"极域键盘驱动重新加锁。", L"小提示");
+            else
+                NotifyFriendly(L"键鼠锁定已经恢复。", L"小提示");
+#else
+            (void)n; (void)drv;
 #endif
             break;
         }
@@ -763,6 +1102,110 @@ void RunEscapeAsync(uint8_t action) {
                 NotifyFriendly(L"没有找到正在运行的极域，暂时不用隐藏窗口。", L"小提示");
 #else
             (void)n;  // 浮冰：注入之后什么也不做，不弹窗
+#endif
+            break;
+        }
+        case ESC_USB_LOCK: {
+            // 恢复 U 盘限制（ESC_USB_UNLOCK 的恢复动作）
+            bool ok = RestoreServiceConfig(L"TDFileFilter");
+#ifndef ICEFLOE_CLIENT
+            if (ok)
+                NotifyFriendly(L"U 盘限制已恢复：极域文件过滤服务 TDFileFilter 已重新启用并启动。\n\n"
+                               L"插上 U 盘后极域会重新按策略限制。", L"小提示");
+            else
+                NotifyFriendly(L"未能恢复 U 盘限制：没有找到 TDFileFilter 服务，"
+                               L"或当前没有管理员权限。", L"小提示");
+#else
+            (void)ok;
+#endif
+            break;
+        }
+        case ESC_NET_LOCK: {
+            // 恢复网络限制（ESC_NET_UNLOCK 的恢复动作）
+            int done = 0;
+            if (RestoreServiceConfig(L"TDNetFilter")) ++done;
+            if (RestoreHostsBackup()) ++done;
+            // 被摘除的 Winsock LSP 只能由极域学生端自己重新安装：重启一次学生端
+            if (KillProcessByPrefix(L"StudentMain") > 0) {
+                Sleep(600);
+                if (StartStudentMain()) ++done;
+            }
+#ifndef ICEFLOE_CLIENT
+            if (done > 0) {
+                wchar_t msg[512];
+                wsprintfW(msg, L"网络限制已恢复 %d 项：TDNetFilter 服务重新启用并启动、"
+                               L"hosts 重定向还原、极域学生端重启以重新安装 Winsock LSP。\n\n"
+                               L"已打开的浏览器需重开才会走回极域的过滤。", done);
+                NotifyFriendly(msg, L"小提示");
+            } else {
+                NotifyFriendly(L"未能恢复网络限制：没有找到 TDNetFilter 服务或极域学生端，"
+                               L"或当前没有管理员权限。", L"小提示");
+            }
+#else
+            (void)done;
+#endif
+            break;
+        }
+        case ESC_EJECT_BROADCAST: {
+            // 恢复广播窗口原样（ESC_INJECT_BROADCAST 的恢复动作）：卸载 BroadcastCtrl.dll
+            int n = EjectDllFromJy(L"BroadcastCtrl.dll");
+#ifndef ICEFLOE_CLIENT
+            if (n > 0)
+                NotifyFriendly(L"广播窗口控制已恢复：BroadcastCtrl.dll 已从极域卸载，"
+                               L"广播窗口恢复极域原本的全屏行为。\n\n"
+                               L"（本机极域工具包若已单独注入该 DLL 则仍保持窗口化）", L"小提示");
+            else
+                NotifyFriendly(L"没有找到已注入的 BroadcastCtrl.dll，广播窗口本来就是极域原样。",
+                               L"小提示");
+#else
+            (void)n;
+#endif
+            break;
+        }
+        case ESC_EJECT_HIDE: {
+            // 恢复窗口正常截屏（ESC_INJECT_HIDE 的恢复动作）：卸载 HideCapture.dll
+            int n = EjectDllFromJy(L"HideCapture.dll");
+#ifndef ICEFLOE_CLIENT
+            if (n > 0)
+                NotifyFriendly(L"窗口截屏已恢复：HideCapture.dll 已从极域卸载，"
+                               L"老师那边又能正常看到你的窗口了。", L"小提示");
+            else
+                NotifyFriendly(L"没有找到已注入的 HideCapture.dll，窗口截屏本来就是正常的。",
+                               L"小提示");
+#else
+            (void)n;
+#endif
+            break;
+        }
+        case ESC_RELOCK_APPS: {
+            // 恢复系统限制（ESC_UNLOCK_APPS 的恢复动作）：按解禁前快照回滚注册表与 hosts
+            int n = RestoreAppsSnapshot();
+#ifndef ICEFLOE_CLIENT
+            if (n < 0) {
+                NotifyFriendly(L"没有找到解禁前的系统限制快照。\n\n"
+                               L"请先执行一次“解除系统限制”再恢复。", L"小提示");
+            } else if (n > 0) {
+                wchar_t msg[512];
+                wsprintfW(msg, L"系统限制已恢复：按解禁前快照还原了 %d 项注册表值 / hosts。", n);
+                NotifyFriendly(msg, L"小提示");
+            } else {
+                NotifyFriendly(L"快照里没有需要还原的项目，系统限制与解禁前一致。", L"小提示");
+            }
+#else
+            (void)n;
+#endif
+            break;
+        }
+        case ESC_RESTORE_BLACKSCREEN: {
+            // 恢复黑屏全屏（ESC_EXIT_BLACKSCREEN 的恢复动作）
+            int n = RestoreBlackFullscreen();
+#ifndef ICEFLOE_CLIENT
+            if (n > 0)
+                NotifyFriendly(L"黑屏窗口已恢复为全屏置顶。", L"小提示");
+            else
+                NotifyFriendly(L"没有找到处于窗口化状态的黑屏窗口。", L"小提示");
+#else
+            (void)n;
 #endif
             break;
         }

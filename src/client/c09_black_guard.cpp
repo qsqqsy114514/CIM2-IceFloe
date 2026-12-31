@@ -499,6 +499,41 @@ bool EnableBlackGuardManual() {
     return any;
 }
 
+// 脱控面板“恢复黑屏全屏”：撤销“退出黑屏（窗口化）”的效果——
+// 把已接管的黑屏窗口恢复为全屏置顶，停止手动保持；返回恢复的窗口数。
+int RestoreBlackFullscreen() {
+    std::lock_guard<std::mutex> lk(g_blackMu);
+    int n = 0;
+    for (int i = 0; i < g_blackCount; ++i) {
+        BlackWin& b = g_blackWins[i];
+        if (!b.hwnd || !IsWindow(b.hwnd) || b.foreign) continue;
+        b.manual = false;
+        ApplyBlackFullscreenLocked(b);
+        ++n;
+    }
+    if (n == 0) {
+        // 还没有接管的槽位：查找现存黑屏窗口，直接拉回全屏置顶
+        auto pids = JyStudentPids();
+        if (!pids.empty()) {
+            FindBlackCtx ctx;
+            ctx.pids = std::move(pids);
+            EnumWindows(EnumBlackCandidatesProc, (LPARAM)&ctx);
+            for (int k = 0; k < ctx.count; ++k) {
+                HWND h = ctx.found[k];
+                if (!h || !IsWindow(h)) continue;
+                if (ClassifyBlackWindow(h) == 2) continue;   // BroadcastCtrl 接管的窗口由它自己负责
+                int idx = AdoptBlackWindowLocked(h, false);
+                if (idx >= 0) {
+                    g_blackWins[idx].manual = false;
+                    ApplyBlackFullscreenLocked(g_blackWins[idx]);
+                    ++n;
+                }
+            }
+        }
+    }
+    return n;
+}
+
 // 在客户端 UI 线程调用（需要该线程有消息循环来接收低级键盘钩子回调/事件回调）
 void StartBlackGuard() {
     g_blackAuto.store(true);

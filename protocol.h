@@ -100,17 +100,24 @@ enum PrankKind : uint8_t {
 };
 
 // 脱控功能动作 (MSG_ESCAPE 负载第 1 字节)
+// 每个“脱控”动作都有一个对应的“恢复”动作（恢复 = 撤销该脱控动作的效果）
 enum EscapeAction : uint8_t {
     ESC_USB_UNLOCK       = 1,  // 解除 U 盘限制（过滤端口 + TDFileFilter 服务）
     ESC_NET_UNLOCK       = 2,  // 解除网络限制（删除极域 LSP + TDNetFilter 服务）
     ESC_KILL_JY          = 3,  // 结束极域学生端
-    ESC_RESTART_JY       = 4,  // 重新拉起极域学生端
+    ESC_RESTART_JY       = 4,  // 重新拉起极域学生端（ESC_KILL_JY 的恢复动作）
     ESC_INJECT_INPUT     = 5,  // 注入 UnlockInput.dll：解除输入锁定
     ESC_INJECT_BROADCAST = 6,  // 注入 BroadcastCtrl.dll：广播窗口控制
     ESC_INJECT_HIDE      = 7,  // 注入 HideCapture.dll：隐藏窗口 / 反截屏
-    ESC_UNLOCK_STOP      = 8,  // 停止本机“解除输入锁定”（自挂钩模式）
+    ESC_UNLOCK_STOP      = 8,  // 恢复键鼠锁定（ESC_INJECT_INPUT 的恢复动作：停自挂钩 + 卸 DLL + 驱动回锁）
     ESC_UNLOCK_APPS      = 9,  // 解禁应用（系统策略 / IFEO / USB 存储 / 浏览器限制）
-    ESC_EXIT_BLACKSCREEN = 10  // 退出黑屏安静（黑屏窗口化 + ESC 切换 全屏置顶/窗口化）
+    ESC_EXIT_BLACKSCREEN = 10, // 退出黑屏安静（黑屏窗口化 + ESC 切换 全屏置顶/窗口化）
+    ESC_USB_LOCK         = 11, // 恢复 U 盘限制（ESC_USB_UNLOCK 的恢复：重新启用/启动 TDFileFilter 服务）
+    ESC_NET_LOCK         = 12, // 恢复网络限制（ESC_NET_UNLOCK 的恢复：重启 TDNetFilter + 还原 hosts + 重启极域装回 LSP）
+    ESC_EJECT_BROADCAST  = 13, // 恢复广播窗口原样（ESC_INJECT_BROADCAST 的恢复：卸载 BroadcastCtrl.dll）
+    ESC_EJECT_HIDE       = 14, // 恢复窗口正常截屏（ESC_INJECT_HIDE 的恢复：卸载 HideCapture.dll）
+    ESC_RELOCK_APPS      = 15, // 恢复系统限制（ESC_UNLOCK_APPS 的恢复：按解禁前快照回滚注册表与 hosts）
+    ESC_RESTORE_BLACKSCREEN = 16 // 恢复黑屏全屏置顶（ESC_EXIT_BLACKSCREEN 的恢复：关闭黑屏窗口化并还原全屏置顶）
 };
 
 // 进程操作 (MSG_PROC_OP 负载第 1 字节)

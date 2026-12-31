@@ -33,12 +33,34 @@ static const wchar_t* kPrankNames[9] = {
     L"故弄玄虚", L"永久弹窗", L"鼠标囚笼", L"数字瘟疫",
     L"蓝屏死机"
 };
-static const wchar_t* kEscNames[10] = {
-    L"解封USB枢纽", L"炸毁网络枷锁", L"猎杀极域核心",
-    L"复活极域傀儡", L"挣脱输入锁链",
-    L"劫持广播权柄", L"幽灵隐身协议",
-    L"重铸键鼠枷锁", L"解除系统封印", L"驱散黑幕（窗口化/ESC）"
+
+// 恶搞参数由程序内置（不再让用户手填）：按类型给出合理默认值
+static uint32_t BuiltinPrankParam(int kind) {
+    switch (kind) {
+    case PRANK_FREEZE:  return 30;   // 凌雪坚冰：敲空格 30 次解除
+    case PRANK_DESKTOP: return 30;   // 数字瘟疫：生成 30 个文件夹
+    default:            return 30;   // 其余类型参数无意义，填默认值
+    }
+}
+
+// 枷锁粉碎按“左脱控 / 右恢复”成对排版：每一行左边是脱控动作，右边是它对应的恢复动作
+struct EscPairRow {
+    uint8_t unlockAction;
+    uint8_t restoreAction;
+    const wchar_t* unlockName;
+    const wchar_t* restoreName;
 };
+static const EscPairRow kEscRows[] = {
+    { ESC_USB_UNLOCK,        ESC_USB_LOCK,             L"解除U盘限制",        L"恢复U盘限制" },
+    { ESC_NET_UNLOCK,        ESC_NET_LOCK,             L"解除网络限制",       L"恢复网络限制" },
+    { ESC_KILL_JY,           ESC_RESTART_JY,           L"结束极域进程",       L"重启极域进程" },
+    { ESC_INJECT_INPUT,      ESC_UNLOCK_STOP,          L"解除输入锁定",       L"恢复键鼠锁定" },
+    { ESC_INJECT_BROADCAST,  ESC_EJECT_BROADCAST,      L"广播窗口控制",       L"恢复广播控制" },
+    { ESC_INJECT_HIDE,       ESC_EJECT_HIDE,           L"窗口截屏隐身",       L"恢复截屏可见" },
+    { ESC_UNLOCK_APPS,       ESC_RELOCK_APPS,          L"解除系统限制",       L"恢复系统限制" },
+    { ESC_EXIT_BLACKSCREEN,  ESC_RESTORE_BLACKSCREEN,  L"退出黑屏（窗口化）", L"恢复黑屏全屏" },
+};
+static const int kEscRowCount = (int)(sizeof(kEscRows) / sizeof(kEscRows[0]));
 
 static void SendPrankKind(int kind) {
     auto c = GetClient(g_sel);
@@ -47,21 +69,19 @@ static void SendPrankKind(int kind) {
         return;
     }
 
-    int secs = 0, param = 30;
+    int secs = 0;
     if (g_prankWnd) {
         wchar_t b[32] = {0};
         GetWindowTextW(GetDlgItem(g_prankWnd, IDC_TOOL_DUR), b, 32);
         secs = _wtoi(b);
-        GetWindowTextW(GetDlgItem(g_prankWnd, IDC_TOOL_PARAM), b, 32);
-        int p = _wtoi(b);
-        if (p > 0) param = p;
     }
     if (secs < 0) secs = 0;
+    uint32_t param = BuiltinPrankParam(kind);
 
     std::string payload;
     payload.push_back((char)kind);
     PutU32(payload, (uint32_t)secs * 1000u);
-    PutU32(payload, (uint32_t)param);
+    PutU32(payload, param);
 
     if (!SendTo(c, MSG_PRANK, payload.data(), payload.size())) {
         TopMostMessageBox(g_prankWnd, L"发送失败：连接已断开。", L"提示", MB_ICONWARNING);
@@ -95,39 +115,29 @@ LRESULT CALLBACK PrankProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
         int m = Dp(16), bw = Dp(326), bh = Dp(58), gap = Dp(12);
-        HWND title = CreateWindowExW(0, L"STATIC", L"幻灵攻击（点击立即对选中目标生效）",
-            WS_CHILD | WS_VISIBLE, m, Dp(2), Dp(500), Dp(24), h, nullptr, g_inst, nullptr);
-        SendMessageW(title, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         for (int i = 0; i < 9; ++i) {
             HWND b = CreateWindowExW(0, L"BUTTON", kPrankNames[i],
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                m + (i % 2) * (bw + gap), Dp(28) + (i / 2) * (bh + gap), bw, bh, h,
+                m + (i % 2) * (bw + gap), Dp(14) + (i / 2) * (bh + gap), bw, bh, h,
                 (HMENU)(INT_PTR)(IDC_TOOL_PRANK_1 + i), g_inst, nullptr);
             SendMessageW(b, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         }
-        int by = Dp(28) + 5 * (bh + gap) + Dp(4);
-        HWND l1 = CreateWindowExW(0, L"STATIC", L"时长(秒, 0=完整一遍):",
-            WS_CHILD | WS_VISIBLE, m, by + Dp(6), Dp(110), Dp(24), h, nullptr, g_inst, nullptr);
+        int by = Dp(14) + 5 * (bh + gap) + Dp(4);
+        HWND l1 = CreateWindowExW(0, L"STATIC", L"时长(秒):",
+            WS_CHILD | WS_VISIBLE, m, by + Dp(6), Dp(80), Dp(24), h, nullptr, g_inst, nullptr);
         HWND e1 = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0",
             WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL,
-            m + Dp(112), by + Dp(4), Dp(60), Dp(26), h,
+            m + Dp(84), by + Dp(4), Dp(60), Dp(26), h,
             (HMENU)(INT_PTR)IDC_TOOL_DUR, g_inst, nullptr);
-        HWND l2 = CreateWindowExW(0, L"STATIC", L"参数:",
-            WS_CHILD | WS_VISIBLE, m + Dp(186), by + Dp(6), Dp(48), Dp(24), h,
-            nullptr, g_inst, nullptr);
-        HWND e2 = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"30",
-            WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL,
-            m + Dp(232), by + Dp(4), Dp(60), Dp(26), h,
-            (HMENU)(INT_PTR)IDC_TOOL_PARAM, g_inst, nullptr);
         HWND stop = CreateWindowExW(0, L"BUTTON", L"停止攻击",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-            m + Dp(310), by, Dp(150), Dp(36), h,
+            m + Dp(176), by, Dp(150), Dp(36), h,
             (HMENU)(INT_PTR)IDC_TOOL_STOP, g_inst, nullptr);
         HWND close = CreateWindowExW(0, L"BUTTON", L"关闭",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-            m + Dp(470), by, Dp(120), Dp(36), h,
+            m + Dp(342), by, Dp(150), Dp(36), h,
             (HMENU)(INT_PTR)IDC_TOOL_CLOSE, g_inst, nullptr);
-        HWND kids[] = {l1, e1, l2, e2, stop, close};
+        HWND kids[] = {l1, e1, stop, close};
         for (HWND k : kids) SendMessageW(k, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         EnableDarkTitleBar(h);
         ApplyAntiCapture(h);
@@ -185,32 +195,38 @@ void OpenPrankWindow() {
     ShowWindow(g_prankWnd, SW_SHOW);
     UpdateWindow(g_prankWnd);
     SetForegroundWindow(g_prankWnd);
-    PostLog("\r\n[幻灵攻击] 指令说明：上帝之鞭时长 0 = 完整播放一遍；其余多数时长 0 = 一直保持，"
-            "需点“停止攻击”才结束。\r\n"
-            "           参数：凌雪坚冰 = 空格次数；数字瘟疫 = 文件夹数量；其余多数可忽略。\r\n", false);
 }
 
 // ---------------------------------------------------------------------------
-// 枷锁粉碎：独立窗口，大按钮
+// 枷锁粉碎：独立窗口，左列脱控 / 右列对应恢复，成对的大按钮
 // ---------------------------------------------------------------------------
 LRESULT CALLBACK EscapeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
         int m = Dp(16), bw = Dp(326), bh = Dp(58), gap = Dp(12);
-        HWND title = CreateWindowExW(0, L"STATIC", L"枷锁粉碎（把自己从极域手里捞出来）",
-            WS_CHILD | WS_VISIBLE, m, Dp(2), Dp(500), Dp(24), h, nullptr, g_inst, nullptr);
-        SendMessageW(title, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-        for (int i = 0; i < 10; ++i) {
-            HWND b = CreateWindowExW(0, L"BUTTON", kEscNames[i],
+        HWND colL = CreateWindowExW(0, L"STATIC", L"脱控",
+            WS_CHILD | WS_VISIBLE, m, Dp(4), bw, Dp(20), h, nullptr, g_inst, nullptr);
+        HWND colR = CreateWindowExW(0, L"STATIC", L"恢复",
+            WS_CHILD | WS_VISIBLE, m + bw + gap, Dp(4), bw, Dp(20), h, nullptr, g_inst, nullptr);
+        SendMessageW(colL, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        SendMessageW(colR, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        for (int i = 0; i < kEscRowCount; ++i) {
+            int y = Dp(28) + i * (bh + gap);
+            HWND bl = CreateWindowExW(0, L"BUTTON", kEscRows[i].unlockName,
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                m + (i % 2) * (bw + gap), Dp(28) + (i / 2) * (bh + gap), bw, bh, h,
-                (HMENU)(INT_PTR)(IDC_TOOL_ESC_1 + i), g_inst, nullptr);
-            SendMessageW(b, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+                m, y, bw, bh, h,
+                (HMENU)(INT_PTR)(IDC_TOOL_ESC_1 + i * 2), g_inst, nullptr);
+            HWND br = CreateWindowExW(0, L"BUTTON", kEscRows[i].restoreName,
+                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                m + bw + gap, y, bw, bh, h,
+                (HMENU)(INT_PTR)(IDC_TOOL_ESC_1 + i * 2 + 1), g_inst, nullptr);
+            SendMessageW(bl, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            SendMessageW(br, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         }
-        int by = Dp(28) + 5 * (bh + gap) + Dp(4);
+        int by = Dp(28) + kEscRowCount * (bh + gap) + Dp(4);
         HWND close = CreateWindowExW(0, L"BUTTON", L"关闭",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-            m + Dp(470), by, Dp(120), Dp(36), h,
+            m + Dp(326), by, Dp(150), Dp(36), h,
             (HMENU)(INT_PTR)IDC_TOOL_CLOSE, g_inst, nullptr);
         SendMessageW(close, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         EnableDarkTitleBar(h);
@@ -229,9 +245,12 @@ LRESULT CALLBACK EscapeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
     case WM_COMMAND: {
         int id = LOWORD(wp);
-        if (id >= IDC_TOOL_ESC_1 && id < IDC_TOOL_ESC_1 + 10) {
+        if (id >= IDC_TOOL_ESC_1 && id < IDC_TOOL_ESC_1 + kEscRowCount * 2) {
             int i = id - IDC_TOOL_ESC_1;
-            SendEscapeAction(i + 1, kEscNames[i]);
+            int row = i / 2;
+            bool isRestore = (i % 2) == 1;
+            SendEscapeAction(isRestore ? kEscRows[row].restoreAction : kEscRows[row].unlockAction,
+                             isRestore ? kEscRows[row].restoreName : kEscRows[row].unlockName);
         } else if (id == IDC_TOOL_CLOSE || id == IDCANCEL) {
             DestroyWindow(h);
         }
@@ -258,15 +277,12 @@ void OpenEscapeWindow() {
     }
     g_escWnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"CIM2EscapeDlg",
         L"CIM2 - 枷锁粉碎", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        CW_USEDEFAULT, CW_USEDEFAULT, Dp(724), Dp(474),
+        CW_USEDEFAULT, CW_USEDEFAULT, Dp(724), Dp(690),
         g_main, nullptr, g_inst, nullptr);
     if (!g_escWnd) return;
     ShowWindow(g_escWnd, SW_SHOW);
     UpdateWindow(g_escWnd);
     SetForegroundWindow(g_escWnd);
-    PostLog("\r\n[枷锁粉碎] 指令说明：“挣脱输入锁链”会注入 DLL 并同时启用客户端自挂钩，"
-            "稳定排在极域钩子之前；\r\n"
-            "           “重铸键鼠枷锁”用于结束解除状态；“复活极域傀儡”会清掉全部注入，等同恢复原样。\r\n", false);
 }
 
 // ---------------------------------------------------------------------------

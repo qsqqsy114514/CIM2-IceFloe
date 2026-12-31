@@ -137,6 +137,7 @@ void BlackGuardToggleForeground();
 void StartBlackGuard();
 void StopBlackGuard();
 bool EnableBlackGuardManual();
+int RestoreBlackFullscreen();
 int ClampSpeed(int v);
 void EndFreeze();
 void FakeErrorThread();

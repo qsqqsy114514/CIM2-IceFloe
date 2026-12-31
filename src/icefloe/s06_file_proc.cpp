@@ -1298,20 +1298,33 @@ static const wchar_t* kPrankNames[9] = {
     L"反截屏层", L"弹窗地狱", L"鼠标囚笼", L"桌面塞满",
     L"伪造蓝屏"
 };
-// 脱控功能按左右两列排版：左列 = 脱控（解除/结束极域控制），
-// 右列 = 恢复（恢复极域 / 恢复正常使用）。按钮名字沿用原来的。
+// 恶搞参数由程序内置（不再让用户手填）：按类型给出合理默认值
+static uint32_t BuiltinPrankParam(int kind) {
+    switch (kind) {
+    case PRANK_FREEZE:  return 30;   // 冻结屏幕：敲空格 30 次解除
+    case PRANK_DESKTOP: return 30;   // 桌面塞满：生成 30 个文件夹
+    default:            return 30;   // 其余类型参数无意义，填默认值
+    }
+}
+// 脱控功能按左右两列成对排版：每一行左列 = 脱控（解除极域控制），
+// 右列 = 该脱控动作对应的恢复（恢复极域限制 / 恢复原样）。
 struct EscPair {
-    uint8_t action;
+    uint8_t unlockAction;
+    uint8_t restoreAction;
     const wchar_t* left;
     const wchar_t* right;
 };
-static const EscPair kEscPairs[5] = {
-    { ESC_KILL_JY,          L"结束极域进程",      L"重启极域进程" },
-    { ESC_INJECT_INPUT,     L"解除输入锁定",      L"恢复键鼠锁定" },
-    { ESC_INJECT_BROADCAST, L"广播窗口控制",      L"解除U盘限制" },
-    { ESC_INJECT_HIDE,      L"窗口截屏隐身",      L"解除网络限制" },
-    { ESC_EXIT_BLACKSCREEN, L"退出黑屏（窗口化）", L"解禁系统限制" }
+static const EscPair kEscPairs[] = {
+    { ESC_USB_UNLOCK,        ESC_USB_LOCK,             L"解除U盘限制",        L"恢复U盘限制" },
+    { ESC_NET_UNLOCK,        ESC_NET_LOCK,             L"解除网络限制",       L"恢复网络限制" },
+    { ESC_KILL_JY,           ESC_RESTART_JY,           L"结束极域进程",       L"重启极域进程" },
+    { ESC_INJECT_INPUT,      ESC_UNLOCK_STOP,          L"解除输入锁定",       L"恢复键鼠锁定" },
+    { ESC_INJECT_BROADCAST,  ESC_EJECT_BROADCAST,      L"广播窗口控制",       L"恢复广播控制" },
+    { ESC_INJECT_HIDE,       ESC_EJECT_HIDE,           L"窗口截屏隐身",       L"恢复截屏可见" },
+    { ESC_UNLOCK_APPS,       ESC_RELOCK_APPS,          L"解除系统限制",       L"恢复系统限制" },
+    { ESC_EXIT_BLACKSCREEN,  ESC_RESTORE_BLACKSCREEN,  L"退出黑屏（窗口化）", L"恢复黑屏全屏" },
 };
+static const int kEscPairCount = (int)(sizeof(kEscPairs) / sizeof(kEscPairs[0]));
 
 static std::vector<std::shared_ptr<ClientConn>> SelectedConns() {
     std::vector<std::shared_ptr<ClientConn>> out;
@@ -1330,21 +1343,19 @@ static void SendPrankKind(int kind) {
         return;
     }
 
-    int secs = 0, param = 30;
+    int secs = 0;
     if (g_prankWnd) {
         wchar_t b[32] = {0};
         GetWindowTextW(GetDlgItem(g_prankWnd, IDC_TOOL_DUR), b, 32);
         secs = _wtoi(b);
-        GetWindowTextW(GetDlgItem(g_prankWnd, IDC_TOOL_PARAM), b, 32);
-        int p = _wtoi(b);
-        if (p > 0) param = p;
     }
     if (secs < 0) secs = 0;
+    uint32_t param = BuiltinPrankParam(kind);
 
     std::string payload;
     payload.push_back((char)kind);
     PutU32(payload, (uint32_t)secs * 1000u);
-    PutU32(payload, (uint32_t)param);
+    PutU32(payload, param);
 
     int n = 0;
     for (auto& c : conns)
@@ -1375,45 +1386,30 @@ LRESULT CALLBACK PrankProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE: {
         if (g_antiCapture) SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
         int m = Dp(16), bw = Dp(326), bh = Dp(58), gap = Dp(12);
-        HWND title = CreateWindowExW(0, L"STATIC", L"恶搞功能（立即作用于所有选中的在线学生）",
-            WS_CHILD | WS_VISIBLE, m, Dp(2), Dp(500), Dp(24), h, nullptr, g_inst, nullptr);
-        SendMessageW(title, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         for (int i = 0; i < 9; ++i) {
             HWND b = CreateWindowExW(0, L"BUTTON", kPrankNames[i],
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                m + (i % 2) * (bw + gap), Dp(28) + (i / 2) * (bh + gap), bw, bh, h,
+                m + (i % 2) * (bw + gap), Dp(14) + (i / 2) * (bh + gap), bw, bh, h,
                 (HMENU)(INT_PTR)(IDC_TOOL_PRANK_1 + i), g_inst, nullptr);
             SendMessageW(b, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         }
-        int by = Dp(28) + 5 * (bh + gap) + Dp(4);
-        HWND l1 = CreateWindowExW(0, L"STATIC", L"时长(秒, 0=完整一遍):",
-            WS_CHILD | WS_VISIBLE, m, by + Dp(6), Dp(110), Dp(24), h, nullptr, g_inst, nullptr);
+        int by = Dp(14) + 5 * (bh + gap) + Dp(4);
+        HWND l1 = CreateWindowExW(0, L"STATIC", L"时长(秒):",
+            WS_CHILD | WS_VISIBLE, m, by + Dp(6), Dp(80), Dp(24), h, nullptr, g_inst, nullptr);
         HWND e1 = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0",
             WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL,
-            m + Dp(112), by + Dp(4), Dp(60), Dp(26), h,
+            m + Dp(84), by + Dp(4), Dp(60), Dp(26), h,
             (HMENU)(INT_PTR)IDC_TOOL_DUR, g_inst, nullptr);
-        HWND l2 = CreateWindowExW(0, L"STATIC", L"参数:",
-            WS_CHILD | WS_VISIBLE, m + Dp(186), by + Dp(6), Dp(48), Dp(24), h,
-            nullptr, g_inst, nullptr);
-        HWND e2 = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"30",
-            WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL,
-            m + Dp(232), by + Dp(4), Dp(60), Dp(26), h,
-            (HMENU)(INT_PTR)IDC_TOOL_PARAM, g_inst, nullptr);
         HWND stop = CreateWindowExW(0, L"BUTTON", L"停止恶搞",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-            m + Dp(310), by, Dp(150), Dp(36), h,
+            m + Dp(176), by, Dp(150), Dp(36), h,
             (HMENU)(INT_PTR)IDC_TOOL_STOP, g_inst, nullptr);
         HWND close = CreateWindowExW(0, L"BUTTON", L"关闭",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-            m + Dp(470), by, Dp(120), Dp(36), h,
+            m + Dp(342), by, Dp(150), Dp(36), h,
             (HMENU)(INT_PTR)IDC_TOOL_CLOSE, g_inst, nullptr);
         (void)stop; (void)close;
-        HWND hint = CreateWindowExW(0, L"STATIC",
-            L"提示：上帝之鞭时长填 0 表示完整播放一遍；其它多数时长填 0 表示一直保持，需点“停止恶搞”才结束。\r\n"
-            L"参数含义：冻结屏幕=空格次数；桌面塞满=文件夹数量；其它多数可忽略。",
-            WS_CHILD | WS_VISIBLE, m, by + Dp(46), Dp(660), Dp(56),
-            h, nullptr, g_inst, nullptr);
-        HWND kids[] = {l1, e1, l2, e2, hint};
+        HWND kids[] = {l1, e1};
         for (HWND k : kids) SendMessageW(k, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         return 0;
     }
@@ -1463,7 +1459,7 @@ void OpenPrankWindow() {
     if (g_prankWnd) { SetForegroundWindow(g_prankWnd); return; }
     g_prankWnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"IceFloePrank",
         L"IceFloe - 恶搞功能", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        CW_USEDEFAULT, CW_USEDEFAULT, Dp(720), Dp(500), g_main, nullptr, g_inst, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, Dp(724), Dp(474), g_main, nullptr, g_inst, nullptr);
     if (!g_prankWnd) return;
     ShowWindow(g_prankWnd, SW_SHOW);
     UpdateWindow(g_prankWnd);
@@ -1475,16 +1471,13 @@ LRESULT CALLBACK EscapeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE: {
         if (g_antiCapture) SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
         int m = Dp(16), bw = Dp(326), bh = Dp(58), gap = Dp(12);
-        HWND title = CreateWindowExW(0, L"STATIC", L"脱控功能（立即作用于所有选中的在线学生）",
-            WS_CHILD | WS_VISIBLE, m, Dp(2), Dp(500), Dp(24), h, nullptr, g_inst, nullptr);
-        SendMessageW(title, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         HWND colL = CreateWindowExW(0, L"STATIC", L"脱控",
             WS_CHILD | WS_VISIBLE, m, Dp(28), bw, Dp(22), h, nullptr, g_inst, nullptr);
         HWND colR = CreateWindowExW(0, L"STATIC", L"恢复",
             WS_CHILD | WS_VISIBLE, m + bw + gap, Dp(28), bw, Dp(22), h, nullptr, g_inst, nullptr);
         SendMessageW(colL, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         SendMessageW(colR, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < kEscPairCount; ++i) {
             int y = Dp(52) + i * (bh + gap);
             HWND bl = CreateWindowExW(0, L"BUTTON", kEscPairs[i].left,
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
@@ -1497,17 +1490,11 @@ LRESULT CALLBACK EscapeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(bl, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
             SendMessageW(br, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         }
-        int by = Dp(52) + 5 * (bh + gap) + Dp(4);
+        int by = Dp(52) + kEscPairCount * (bh + gap) + Dp(4);
         HWND close = CreateWindowExW(0, L"BUTTON", L"关闭",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-            m + Dp(470), by, Dp(120), Dp(36), h,
+            m + Dp(326), by, Dp(150), Dp(36), h,
             (HMENU)(INT_PTR)IDC_TOOL_CLOSE, g_inst, nullptr);
-        HWND hint = CreateWindowExW(0, L"STATIC",
-            L"提示：“解除输入锁定”会注入 DLL 并同时启用客户端自挂钩，稳定排在极域钩子之前；\r\n"
-            L"“退出黑屏（窗口化）”把教师黑屏变成普通窗口，按 ESC 可在全屏置顶/窗口化间切换。",
-            WS_CHILD | WS_VISIBLE, m, by + Dp(46), Dp(660), Dp(56),
-            h, nullptr, g_inst, nullptr);
-        SendMessageW(hint, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         SendMessageW(close, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         return 0;
     }
@@ -1529,11 +1516,14 @@ LRESULT CALLBACK EscapeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
     case WM_COMMAND: {
         int id = LOWORD(wp);
-        if (id >= IDC_TOOL_ESC_1 && id < IDC_TOOL_ESC_1 + 10) {
+        if (id >= IDC_TOOL_ESC_1 && id < IDC_TOOL_ESC_1 + kEscPairCount * 2) {
             int i = id - IDC_TOOL_ESC_1;
             int row = i / 2;
-            const wchar_t* label = (i % 2 == 0) ? kEscPairs[row].left : kEscPairs[row].right;
-            SendEscapeAction(kEscPairs[row].action, label);
+            bool isRestore = (i % 2) == 1;
+            if (isRestore)
+                SendEscapeAction(kEscPairs[row].restoreAction, kEscPairs[row].right);
+            else
+                SendEscapeAction(kEscPairs[row].unlockAction, kEscPairs[row].left);
         } else if (id == IDC_TOOL_CLOSE || id == IDCANCEL) {
             DestroyWindow(h);
         }
@@ -1555,7 +1545,7 @@ void OpenEscapeWindow() {
     if (g_escWnd) { SetForegroundWindow(g_escWnd); return; }
     g_escWnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"IceFloeEscape",
         L"IceFloe - 脱控功能", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        CW_USEDEFAULT, CW_USEDEFAULT, Dp(720), Dp(540), g_main, nullptr, g_inst, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, Dp(724), Dp(740), g_main, nullptr, g_inst, nullptr);
     if (!g_escWnd) return;
     ShowWindow(g_escWnd, SW_SHOW);
     UpdateWindow(g_escWnd);
