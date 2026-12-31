@@ -1134,11 +1134,14 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_APP_FILE: {
         std::string data;
+        std::shared_ptr<ClientConn> from;
         {
             std::lock_guard<std::mutex> lk(g_fileBufMu);
             data.swap(g_filePending);
+            from.swap(g_fileRespConn);
         }
-        PopulateFileList(data);
+        // 只接受当前文件窗口目标学生的响应（迟到的旧响应直接丢弃）
+        if (from && g_fileConn == from) PopulateFileList(data);
         return 0;
     }
     case WM_APP_FILE_RES: {
@@ -1157,11 +1160,13 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_APP_PROC_RES: {
         std::string data;
+        std::shared_ptr<ClientConn> from;
         {
             std::lock_guard<std::mutex> lk(g_procBufMu);
             data.swap(g_procPending);
+            from.swap(g_procRespConn);
         }
-        PopulateProcList(data);
+        if (from && g_procConn == from) PopulateProcList(data);
         return 0;
     }
     case WM_APP_ROOM:

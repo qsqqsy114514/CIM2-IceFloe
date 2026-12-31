@@ -443,8 +443,9 @@ void HandleMainCommand(int id) {
     case IDC_BTN_DISCONNECT:
         if (!RequireClient(c)) return;
         SendTo(c, MSG_BYE, nullptr, 0);
-        // 只关发送方向，确保 BYE 先发完；对端收到后自行退出并关闭连接，
-        // 避免立即 RST 把还没读走的 BYE 丢弃，导致客户端残留在托盘
+        // 出站队列是异步的：先等 BYE 真正发完，再只关发送方向。
+        // 对端收到后自行退出并关闭连接，避免 RST 把还没读走的 BYE 丢弃。
+        c->out.Flush(2000);
         shutdown(c->sock, SD_SEND);
         PostLog("\r\n[已通知客户端退出]\r\n", false);
         break;

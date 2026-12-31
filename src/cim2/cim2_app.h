@@ -55,6 +55,8 @@
 
 #include "protocol.h"
 #include "src/fx/fx_api.h"
+#include "src/core/outbox.h"
+#include "src/core/file_sink.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -193,13 +195,12 @@ struct ClientConn {
     std::mutex metaMu;
 
     std::mutex sendMu;
+    cim::Outbox out;              // 每个连接独立的出站队列 + 写线程（SendTo 只入队）
     std::atomic<bool> alive{true};
 
     std::mutex dlMu;
     std::string dlName;
-    std::string dlBuf;
-    uint64_t dlTotal = 0;
-    bool dlActive = false;
+    cim::FileSink dl;             // 流式落盘，不再整文件缓存在内存
     bool dlOpenAfter = false;
     std::wstring dlSavePath;
 };
@@ -279,7 +280,6 @@ void UpdateChatWindowTitle();
 std::string ClientDisplayName(const std::shared_ptr<ClientConn>& c);
 LRESULT CALLBACK PrankProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 bool PrepareDeployFile();
-void ResetDeployFile();
 LRESULT CALLBACK PromptProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 void RefreshClientList();
 bool RequireClient(const std::shared_ptr<ClientConn>& c);
@@ -313,7 +313,6 @@ extern std::vector<std::shared_ptr<ClientConn>> g_clients;
 extern std::mutex g_clientsMu;
 extern int g_comdPort;
 extern bool g_controlEnabled;
-extern bool g_deployBat;
 extern int g_dpi;
 extern HWND g_escWnd;
 extern HWND g_fileBtns[4];

@@ -89,9 +89,7 @@ static void FileDownloadIndex(int idx, bool openAfter = false,
     {
         std::lock_guard<std::mutex> lk(c->dlMu);
         c->dlName = e.name;
-        c->dlBuf.clear();
-        c->dlTotal = 0;
-        c->dlActive = false;
+        c->dl.Abort();
         c->dlSavePath = file;
         c->dlOpenAfter = openAfter;
     }

@@ -52,6 +52,7 @@
 // ---- 原文件公共 include / 宏 / using ----
 
 #include "src/fx/fx_api.h"
+#include "src/core/outbox.h"
 #include "protocol.h"
 #include <atomic>
 #include <cstdio>
@@ -240,7 +241,8 @@ extern std::mutex g_screenMu;
 extern std::atomic<bool> g_screenOn;
 extern std::atomic<int> g_screenQuality;
 extern std::thread g_screenThread;
-extern std::mutex g_sendMu;
+extern std::mutex g_sendMu;      // 只保护 g_sock 句柄本身的赋值/读取，不再用于发送
+extern cim::Outbox g_out;        // 出站队列：所有发送都入队，由独立写线程发到 g_sock
 extern std::string g_serverText;
 extern SOCKET g_sock;
 extern HWND g_statusCtrl;

@@ -285,72 +285,55 @@ bool PromptRun(HWND owner, std::wstring& path, std::wstring& args) {
     return ctx.ok;
 }
 
-// 下载落盘
-static void SaveDownloaded(std::shared_ptr<ClientConn> c,
-                           const std::string& name, const std::string& data) {
-    std::wstring target;
-    bool openAfter = c->dlOpenAfter;
-    c->dlOpenAfter = false;
-    if (!c->dlSavePath.empty()) {
-        target = c->dlSavePath;
-    } else {
-        std::wstring dir = Utf8ToWide(GetExeDir()) + L"\\downloads";
-        CreateDirectoryW(dir.c_str(), nullptr);
-        target = dir + L"\\" + Utf8ToWide(SanitizeName(name));
-    }
-    c->dlSavePath.clear();
-
-    HANDLE f = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) {
-        Log("[下载失败] 无法写入: " + WideToUtf8(target));
-        return;
-    }
-    DWORD wr = 0;
-    WriteFile(f, data.data(), (DWORD)data.size(), &wr, nullptr);
-    CloseHandle(f);
-    Log("[下载完成] 已保存到 " + WideToUtf8(target));
-    if (openAfter)
-        ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+// 下载落盘（流式）：每收到一块直接写 <目标>.part，收满后原子改名为目标文件。
+// 不再把整文件（最多 256MB）缓存在内存中，接收线程也不会在写盘期间停摆。
+static std::wstring ChooseDownloadTarget(ClientConn& c, const std::string& name) {
+    if (!c.dlSavePath.empty()) return c.dlSavePath;
+    std::wstring dir = Utf8ToWide(GetExeDir()) + L"\\downloads";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\" + Utf8ToWide(SanitizeName(name));
 }
 
 void HandleFileData(std::shared_ptr<ClientConn> c, const std::string& p) {
     if (p.size() < 16) return;
     uint64_t off = GetU64(p, 0);
     uint64_t total = GetU64(p, 8);
-    std::string chunk = p.substr(16);
 
     std::lock_guard<std::mutex> lk(c->dlMu);
 
     if (total > 256ull * 1024ull * 1024ull) {
-        c->dlActive = false;
+        c->dl.Abort();
         Log("[下载失败] 文件超过 256MB 限制");
         return;
     }
     if (off == 0) {
-        c->dlBuf.clear();
-        c->dlTotal = total;
-        c->dlActive = true;
+        c->dl.Abort();
+        std::wstring target = ChooseDownloadTarget(*c, c->dlName);
+        c->dlSavePath.clear();
+        std::string err;
+        if (!c->dl.Begin(target, total, err)) {
+            Log("[下载失败] " + err + ": " + WideToUtf8(target));
+            return;
+        }
     }
-    if (!c->dlActive) return;
+    if (!c->dl.active()) return;
 
-    if (off == c->dlBuf.size()) {
-        c->dlBuf += chunk;
-    } else if (off < c->dlBuf.size()) {
-        c->dlBuf.resize((size_t)off);
-        c->dlBuf += chunk;
-    } else {
-        c->dlActive = false;
-        Log("[下载失败] 数据块不连续");
-        return;
+    std::string err;
+    if (!c->dl.Write(off, p.data() + 16, p.size() - 16, err)) {
+        Log("[下载失败] " + err);
+        return;   // FileSink 失败时已自行关闭并删除临时文件
     }
-
-    if ((uint64_t)c->dlBuf.size() >= c->dlTotal) {
-        c->dlActive = false;
-        std::string data = c->dlBuf;
-        std::string name = c->dlName;
-        c->dlBuf.clear();
-        SaveDownloaded(c, name, data);
+    if (c->dl.complete()) {
+        bool openAfter = c->dlOpenAfter;
+        c->dlOpenAfter = false;
+        std::wstring target = c->dl.target();
+        if (c->dl.Finish(err)) {
+            Log("[下载完成] 已保存到 " + WideToUtf8(target));
+            if (openAfter)
+                ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        } else {
+            Log("[下载失败] " + err + ": " + WideToUtf8(target));
+        }
     }
 }
 
@@ -533,9 +516,7 @@ static void FileDownloadIndex(int idx, bool openAfter = false,
     {
         std::lock_guard<std::mutex> lk(c->dlMu);
         c->dlName = e.name;
-        c->dlBuf.clear();
-        c->dlTotal = 0;
-        c->dlActive = false;
+        c->dl.Abort();
         c->dlSavePath = file;
         c->dlOpenAfter = openAfter;
     }

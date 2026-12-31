@@ -254,6 +254,10 @@ bool ParseEmbeddedConfig(std::string& host, int& port) {
 // ---------------------------------------------------------------------------
 // 状态与发送
 // ---------------------------------------------------------------------------
+// 发送统一走出站队列（见 src/core/outbox.h）：调用方（UI/截屏/文件/网络线程）
+// 只入队立即返回，由写线程独占 socket 的 send；屏幕帧在队列拥塞时可丢弃。
+cim::Outbox g_out;
+
 void PostStatus(const std::string& text) {
     {
         std::lock_guard<std::mutex> lk(g_statusMu);
@@ -263,9 +267,7 @@ void PostStatus(const std::string& text) {
 }
 
 bool SendLocked(uint8_t type, const void* data, size_t len) {
-    std::lock_guard<std::mutex> lk(g_sendMu);
-    if (g_sock == INVALID_SOCKET) return false;
-    return SendMsg(g_sock, type, data, (uint32_t)len);
+    return g_out.Push(type, data, len, type == MSG_SCREEN_FRAME);
 }
 
 // ---------------------------------------------------------------------------

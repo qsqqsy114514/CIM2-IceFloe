@@ -63,6 +63,8 @@
 #define _UNICODE
 #include "protocol.h"
 #include "src/fx/fx_api.h"
+#include "src/core/outbox.h"
+#include "src/core/file_sink.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -200,19 +202,18 @@ struct ClientConn {
     u_short peerPort = 0;
     std::wstring host;
     std::mutex sendMu;
+    cim::Outbox out;                    // 闲置连接各自的出站队列 + 写线程
     std::atomic<bool> alive{true};
     std::atomic<bool> closed{false};   // 连接线程已结束（socket 已关闭，对端退出已确认）
-    // 下载状态（文件管理）
+    // 下载状态（文件管理）：流式落盘，不再把整个文件缓存在内存里
     std::mutex dlMu;
     std::string dlName;
-    std::string dlBuf;
-    uint64_t dlTotal = 0;
-    bool dlActive = false;
+    cim::FileSink dl;
     bool dlOpenAfter = false;
     std::wstring dlSavePath;
+    // 所有线程只入队，不直接 send；详见 src/core/outbox.h
     bool Send(uint8_t type, const void* data, size_t len) {
-        std::lock_guard<std::mutex> lk(sendMu);
-        return SendMsg(sock, type, data, len);
+        return out.Push(type, data, len);
     }
 };
 
@@ -367,6 +368,7 @@ extern HIMAGELIST g_fileIcons;
 extern HWND g_fileList;
 extern std::mutex g_fileOpMu;
 extern std::string g_fileOpPending;
+extern std::shared_ptr<ClientConn> g_fileRespConn;
 extern std::string g_filePath;
 extern HWND g_filePathEdit;
 extern std::string g_filePending;
@@ -398,6 +400,7 @@ extern std::mutex g_procBufMu;
 extern std::shared_ptr<ClientConn> g_procConn;
 extern HWND g_procList;
 extern std::string g_procPending;
+extern std::shared_ptr<ClientConn> g_procRespConn;
 extern HWND g_procTarget;
 extern std::vector<std::shared_ptr<ClientConn>> g_procTargets;
 extern HWND g_procWnd;

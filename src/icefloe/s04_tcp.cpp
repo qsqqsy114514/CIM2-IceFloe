@@ -186,10 +186,12 @@ static void ClientThread(SOCKET s) {
 
     auto Finish = [&]() {
         conn->alive.store(false);
+        conn->out.Stop();          // 先停写线程（shutdown 已让阻塞的 send 返回）
         closesocket(s);
         conn->closed.store(true);
         g_connWaitCv.notify_all();
     };
+    conn->out.Start(s);            // 本条连接的写线程：Send 只入队，不阻塞调用线程
 
     // 首包（MSG_HELLO）最多等 10 秒：只建连不发数据的连接不能永久占住线程。
     // 握手完成后取消接收超时，长连接的空闲/半开状态交给 TCP 保活判断。
@@ -269,13 +271,14 @@ static void ClientThread(SOCKET s) {
                 }
             }
         } else if (type == MSG_LIST_RESP) {
-            if (g_fileWnd && g_fileConn && g_fileConn == conn) {
-                {
-                    std::lock_guard<std::mutex> lk(g_fileBufMu);
-                    g_filePending = payload;
-                }
-                if (g_main) PostMessageW(g_main, WM_APP_FILE, 0, 0);
+            // 不在网络线程读取窗口句柄/目标连接（跨线程数据竞争）：
+            // 结果连同来源连接一起入槽，由 UI 线程在 WM_APP_FILE 里核对 g_fileConn。
+            {
+                std::lock_guard<std::mutex> lk(g_fileBufMu);
+                g_filePending = payload;
+                g_fileRespConn = conn;
             }
+            if (g_main) PostMessageW(g_main, WM_APP_FILE, 0, 0);
         } else if (type == MSG_FILE_DATA) {
             HandleFileData(conn, payload);
         } else if (type == MSG_FILE_OP_RESP) {
@@ -285,13 +288,12 @@ static void ClientThread(SOCKET s) {
             }
             if (g_main) PostMessageW(g_main, WM_APP_FILE_RES, 0, 0);
         } else if (type == MSG_PROC_RESP) {
-            if (g_procWnd && g_procConn && g_procConn == conn) {
-                {
-                    std::lock_guard<std::mutex> lk(g_procBufMu);
-                    g_procPending = payload;
-                }
-                if (g_main) PostMessageW(g_main, WM_APP_PROC_RES, 0, 0);
+            {
+                std::lock_guard<std::mutex> lk(g_procBufMu);
+                g_procPending = payload;
+                g_procRespConn = conn;
             }
+            if (g_main) PostMessageW(g_main, WM_APP_PROC_RES, 0, 0);
         } else if (type == MSG_PROC_OP_RESP) {
             if (payload.size() >= 2) {
                 bool ok = payload[1] != 0;
@@ -329,6 +331,8 @@ static void ClientThread(SOCKET s) {
     }
     conn->alive.store(false);
     UnregisterClient(key, conn);
+    shutdown(s, SD_BOTH);          // 让写线程的阻塞 send 立即返回
+    conn->out.Stop();
     closesocket(s);
     conn->closed.store(true);
     g_connWaitCv.notify_all();

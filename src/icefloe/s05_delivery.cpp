@@ -29,8 +29,9 @@
 
 #include "icefloe_app.h"
 
-// 内嵌客户端提取 / 投递
-// ---------------------------------------------------------------------------
+// 内嵌客户端提取：只取一次原始镜像，HTTP 服务原样发送，不再按请求改写配置块。
+// 客户端回连地址由运行命令参数传入（`iXXXX.exe /restart <服务端IP> <端口>`），
+// 因此删掉了旧的 128 字节 RCDCFG 扫描/回写逻辑（多网卡、多台下载也不再需要按 Host 重写）。
 static bool ExtractClientBytes(std::string& out) {
     HRSRC res = FindResourceW(g_inst, L"ICEFLOECLIENT", RT_RCDATA);
     if (!res) return false;
@@ -43,33 +44,10 @@ static bool ExtractClientBytes(std::string& out) {
     return true;
 }
 
-// 在内存镜像中定位真正的 128 字节配置块并写入回连 IP:PORT。
-// "RCDCFG:" 在 exe 里可能出现多次：代码里的字符串字面量在前，真正的配置块在后。
-// 必须逐个校验 "RCDCFG:<ip>:<port>" 格式，否则会把配置写进代码段。
-static bool PatchConfigBytes(const std::string& src, const std::string& ip,
-                             int port, std::string& out) {
-    out = src;
-    size_t pos = std::string::npos;
-    for (size_t p = out.find("RCDCFG:"); p != std::string::npos;
-         p = out.find("RCDCFG:", p + 1)) {
-        size_t e = out.find('\0', p + 7);
-        if (e == std::string::npos || e - (p + 7) < 3) continue;
-        std::string cur = out.substr(p + 7, e - (p + 7));
-        size_t colon = cur.rfind(':');
-        if (colon == std::string::npos) continue;
-        std::string h = cur.substr(0, colon);
-        int pt = std::atoi(cur.c_str() + colon + 1);
-        if (h.empty() || pt <= 0 || pt > 65535) continue;
-        if (p + 128 > out.size()) continue;
-        pos = p;
-        break;
-    }
-    if (pos == std::string::npos) return false;
-    std::string cfg = "RCDCFG:" + ip + ":" + std::to_string(port);
-    if (cfg.size() >= 128) return false;
-    std::fill(out.begin() + pos, out.begin() + pos + 128, '\0');
-    memcpy(&out[pos], cfg.data(), cfg.size());
-    return true;
+// 运行命令参数：`/restart <服务端IP> <TCP端口>`（约 30 字符，远低于 160 宽字符参数槽上限）。
+// 客户端按参数连接服务端；不再依赖改写 exe 内的 RCDCFG 配置块。
+static std::wstring BuildRunArgs() {
+    return L"/restart " + Utf8ToWide(GetLocalIPv4()) + L" " + std::to_wstring(g_port);
 }
 
 // ---------------------------------------------------------------------------
@@ -82,8 +60,7 @@ static bool PatchConfigBytes(const std::string& src, const std::string& ip,
 //    没有“发完盲等 Sleep(2000)”，也没有重复连发。
 // ---------------------------------------------------------------------------
 static std::mutex g_httpFileMu;
-static std::string g_httpFile;
-static std::string g_clientImage;      // 内嵌客户端原始镜像（按 Host 动态写回连 IP）
+static std::string g_clientImage;      // 内嵌客户端原始镜像（原样发送，不再改写）
 static std::atomic<uint16_t> g_httpPort{0};
 static std::atomic<bool> g_httpRunning{false};
 
@@ -232,47 +209,12 @@ static void HandleHttpClient(SOCKET c, const std::string& peerIp) {
         return;
     }
 
-    // 从 Host 头解析学生实际访问的本机 IP：多网卡（物理 + VMnet1/VMnet8）下，
-    // 客户端必须回连「它下载时用的那块网卡」，否则会出现下载成功却不上线。
-    std::string hostIp;
-    {
-        size_t p = 0;
-        while ((p = req.find("Host:", p)) != std::string::npos) {
-            size_t e = req.find("\r\n", p);
-            if (e == std::string::npos) e = req.size();
-            std::string line = req.substr(p + 5, e - (p + 5));
-            size_t a = line.find_first_not_of(" \t");
-            if (a != std::string::npos) {
-                std::string hv = line.substr(a);
-                size_t colon = hv.rfind(':');
-                if (colon != std::string::npos) hv = hv.substr(0, colon);
-                if (IsValidIPv4(hv)) { hostIp = hv; break; }
-            }
-            p = e;
-        }
-    }
-
+    // 内嵌客户端镜像原样发送：回连地址（IP / 端口）由运行命令行参数传入，
+    // 因此下载内容与 Host、网卡无关，多台学生机并发下载零额外处理。
     std::string body;
     {
         std::lock_guard<std::mutex> lk(g_httpFileMu);
-        std::string src = g_clientImage;
-        if (src.empty() && !g_httpFile.empty()) {
-            FILE* f = _wfopen(std::filesystem::u8path(g_httpFile).wstring().c_str(), L"rb");
-            if (f) {
-                fseek(f, 0, SEEK_END);
-                long sz = ftell(f);
-                fseek(f, 0, SEEK_SET);
-                if (sz > 0) {
-                    src.resize((size_t)sz);
-                    if (fread(&src[0], 1, (size_t)sz, f) != (size_t)sz) src.clear();
-                }
-                fclose(f);
-            }
-        }
-        if (!src.empty()) {
-            std::string targetIp = !hostIp.empty() ? hostIp : GetLocalIPv4();
-            if (!PatchConfigBytes(src, targetIp, g_port, body)) body.clear();
-        }
+        body = g_clientImage;
     }
 
     if (body.empty()) {
@@ -335,8 +277,8 @@ static void HandleHttpClient(SOCKET c, const std::string& peerIp) {
              Utf8ToWide(peerIp) + L"），不下发运行指令");
         return;
     }
-    std::string runPkt = BuildRun(RemotePathOf(dlName), L"/restart");
-    SendComd(runIp, runPkt);   // 单播一次；学生机客户端启动后自行连回并上线
+    std::string runPkt = BuildRun(RemotePathOf(dlName), BuildRunArgs());
+    SendComd(runIp, runPkt);   // 单播一次；学生机客户端启动后按参数连回并上线
     LogW(L"[投递] " + Utf8ToWide(dlName) + L" 下载完成（HTTP 对端 " + Utf8ToWide(peerIp) +
          L"，目标 " + Utf8ToWide(runIp) + L"），已单播运行指令");
 
@@ -422,33 +364,24 @@ void EnsureHttpServer() {
         std::thread(HttpServerThread).detach();
 }
 
-// 提取内嵌客户端到内存镜像；HTTP 服务按请求 Host 动态写入回连 IP，
-// 选中网卡变化后按新 IP 重新准备，保证多网卡环境下客户端回连地址始终正确。
-static std::mutex  g_prepMu;
+// 提取内嵌客户端到内存镜像（只做一次）。客户端回连地址由运行命令行参数传入，
+// 因此换网卡/换 IP 无需重新提取或改写镜像。
+static std::mutex g_prepMu;
 static bool        g_preparedOk = false;
-static std::string g_preparedIp;
 
 bool PrepareClientFile() {
     std::lock_guard<std::mutex> lk(g_prepMu);
-    std::string local = GetLocalIPv4();
-    if (g_preparedOk && g_preparedIp == local && !g_clientImage.empty()) return true;
+    if (g_preparedOk && !g_clientImage.empty()) return true;
     g_preparedOk = false;
     std::string image;
     if (!ExtractClientBytes(image)) {
         Log("投递失败：内嵌客户端资源提取失败。");
         return false;
     }
-    std::string probe;
-    if (!PatchConfigBytes(image, local, g_port, probe)) {
-        Log("投递失败：内嵌客户端中未找到合法 RCDCFG 配置块。");
-        return false;
-    }
     {
         std::lock_guard<std::mutex> flk(g_httpFileMu);
         g_clientImage = std::move(image);
-        g_httpFile.clear();
     }
-    g_preparedIp = local;
     g_preparedOk = true;
     return true;
 }

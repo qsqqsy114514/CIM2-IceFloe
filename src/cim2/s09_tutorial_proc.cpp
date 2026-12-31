@@ -986,17 +986,9 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             (HMENU)(INT_PTR)IDC_SET_ANTICAP, g_inst, nullptr);
         SendMessageW(ac, BM_SETCHECK, g_antiCapture ? BST_CHECKED : BST_UNCHECKED, 0);
         y += Dp(40);
-        HWND l1 = CreateWindowExW(0, L"STATIC", L"空降方式：",
-            WS_CHILD | WS_VISIBLE, m, y + Dp(3), Dp(90), lh, h, nullptr, g_inst, nullptr);
-        HWND r1 = CreateWindowExW(0, L"BUTTON", L"bat 分批（三条 echo 写 bat 再执行，步骤多）",
-            WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, m + Dp(96), y, Dp(360), lh, h,
-            (HMENU)(INT_PTR)IDC_SET_DEPLOY_BAT, g_inst, nullptr);
+        HWND l1 = CreateWindowExW(0, L"STATIC", L"空降方式：单条 curl 直连，下载完成后再下发运行命令",
+            WS_CHILD | WS_VISIBLE, m, y + Dp(3), Dp(440), lh, h, nullptr, g_inst, nullptr);
         y += Dp(32);
-        HWND r2 = CreateWindowExW(0, L"BUTTON", L"直接传（单条 curl 命令，推荐）",
-            WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, m + Dp(96), y, Dp(360), lh, h,
-            (HMENU)(INT_PTR)IDC_SET_DEPLOY_DIRECT, g_inst, nullptr);
-        SendMessageW(g_deployBat ? r1 : r2, BM_SETCHECK, BST_CHECKED, 0);
-        y += Dp(44);
         HWND l2 = CreateWindowExW(0, L"STATIC", L"COMD 端口：",
             WS_CHILD | WS_VISIBLE, m, y + Dp(3), Dp(90), lh, h, nullptr, g_inst, nullptr);
         wchar_t pb[16] = {0};
@@ -1044,7 +1036,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         HWND close = CreateWindowExW(0, L"BUTTON", L"关闭",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, m + Dp(136), y, Dp(120), Dp(36), h,
             (HMENU)(INT_PTR)IDC_SET_CLOSE, g_inst, nullptr);
-        HWND kids[] = {ac, l1, r1, r2, l2, ep, lnic, nic, hint, save, close};
+        HWND kids[] = {ac, l1, l2, ep, lnic, nic, hint, save, close};
         for (HWND k : kids) SendMessageW(k, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         EnableDarkTitleBar(h);
         ApplyAntiCapture(h);
@@ -1065,8 +1057,6 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == IDC_SET_SAVE) {
             g_antiCapture = SendDlgItemMessageW(h, IDC_SET_ANTICAP, BM_GETCHECK, 0, 0)
                             == BST_CHECKED;
-            g_deployBat = SendDlgItemMessageW(h, IDC_SET_DEPLOY_BAT, BM_GETCHECK, 0, 0)
-                          == BST_CHECKED;
             int p = GetDlgInt(h, IDC_SET_COMDPORT, 0);
             g_comdPort = (p > 0 && p <= 65535) ? p : 0;
             std::string oldSel, newSel;
@@ -1081,9 +1071,8 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             ApplyAntiCaptureAll();
             if (newSel != oldSel) {
                 g_localIp = GetLocalIPv4();
-                ResetDeployFile();     // 用新 IP 重写内嵌客户端的回连配置
                 PostLog("\r\n[设置] 本机网卡已切换为 " + g_localIp +
-                        "，内嵌客户端回连地址已更新，请重新空降客户端。\r\n", false);
+                        "，请重新空降客户端。\r\n", false);
             } else {
                 PostLog("\r\n[设置] 已保存\r\n", false);
             }

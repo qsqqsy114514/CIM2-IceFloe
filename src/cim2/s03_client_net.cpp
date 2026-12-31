@@ -44,9 +44,8 @@ static int IndexOfClient(const std::shared_ptr<ClientConn>& c) {
 bool SendTo(const std::shared_ptr<ClientConn>& c, uint8_t type,
                    const void* data, size_t len) {
     if (!c) return false;
-    std::lock_guard<std::mutex> lk(c->sendMu);
-    if (c->sock == INVALID_SOCKET) return false;
-    return SendMsg(c->sock, type, data, (uint32_t)len);
+    // 只入队，立即返回：UI 线程不会被对端慢读阻塞；实际发送由该连接的写线程完成
+    return c->out.Push(type, data, len);
 }
 
 static void ListViewSetSubItem(HWND lv, int item, int sub, const wchar_t* text) {
@@ -224,71 +223,54 @@ std::wstring DesktopDir() {
     return d;
 }
 
-static void SaveDownloaded(const std::shared_ptr<ClientConn>& c,
-                           const std::string& name, const std::string& data) {
-    std::wstring target;
-    bool openAfter = c->dlOpenAfter;
-    c->dlOpenAfter = false;
-    if (!c->dlSavePath.empty()) {
-        target = c->dlSavePath;
-    } else {
-        std::wstring dir = GetExeDir() + L"\\downloads";
-        CreateDirectoryW(dir.c_str(), nullptr);
-        target = dir + L"\\" + Utf8ToWide(SanitizeName(name));
-    }
-    c->dlSavePath.clear();
-
-    HANDLE f = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) {
-        PostLog("\r\n[下载失败] 无法写入: " + WideToUtf8(target) + "\r\n", false);
-        return;
-    }
-    DWORD wr = 0;
-    WriteFile(f, data.data(), (DWORD)data.size(), &wr, nullptr);
-    CloseHandle(f);
-    PostLog("\r\n[下载完成] 已保存到 " + WideToUtf8(target) + "\r\n", false);
-    if (openAfter)
-        ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+// 流式落盘（见 src/core/file_sink.h）：收到即写 <目标>.part，收满后原子改名。
+static std::wstring ChooseDownloadTarget(ClientConn& c, const std::string& name) {
+    if (!c.dlSavePath.empty()) return c.dlSavePath;
+    std::wstring dir = GetExeDir() + L"\\downloads";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\" + Utf8ToWide(SanitizeName(name));
 }
 
 static void HandleFileData(const std::shared_ptr<ClientConn>& c, const std::string& p) {
     if (p.size() < 16) return;
     uint64_t off = GetU64(p, 0);
     uint64_t total = GetU64(p, 8);
-    std::string chunk = p.substr(16);
 
     std::lock_guard<std::mutex> lk(c->dlMu);
 
     if (total > 256ull * 1024ull * 1024ull) {
-        c->dlActive = false;
+        c->dl.Abort();
         PostLog("\r\n[下载失败] 文件超过 256MB 限制\r\n", false);
         return;
     }
     if (off == 0) {
-        c->dlBuf.clear();
-        c->dlTotal = total;
-        c->dlActive = true;
+        c->dl.Abort();
+        std::wstring target = ChooseDownloadTarget(*c, c->dlName);
+        c->dlSavePath.clear();
+        std::string err;
+        if (!c->dl.Begin(target, total, err)) {
+            PostLog("\r\n[下载失败] " + err + ": " + WideToUtf8(target) + "\r\n", false);
+            return;
+        }
     }
-    if (!c->dlActive) return;
+    if (!c->dl.active()) return;
 
-    if (off == c->dlBuf.size()) {
-        c->dlBuf += chunk;
-    } else if (off < c->dlBuf.size()) {
-        c->dlBuf.resize((size_t)off);
-        c->dlBuf += chunk;
-    } else {
-        c->dlActive = false;
-        PostLog("\r\n[下载失败] 数据块不连续\r\n", false);
+    std::string err;
+    if (!c->dl.Write(off, p.data() + 16, p.size() - 16, err)) {
+        PostLog("\r\n[下载失败] " + err + "\r\n", false);
         return;
     }
-
-    if ((uint64_t)c->dlBuf.size() >= c->dlTotal) {
-        c->dlActive = false;
-        std::string data = c->dlBuf;
-        std::string name = c->dlName;
-        c->dlBuf.clear();
-        SaveDownloaded(c, name, data);
+    if (c->dl.complete()) {
+        bool openAfter = c->dlOpenAfter;
+        c->dlOpenAfter = false;
+        std::wstring target = c->dl.target();
+        if (c->dl.Finish(err)) {
+            PostLog("\r\n[下载完成] 已保存到 " + WideToUtf8(target) + "\r\n", false);
+            if (openAfter)
+                ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        } else {
+            PostLog("\r\n[下载失败] " + err + ": " + WideToUtf8(target) + "\r\n", false);
+        }
     }
 }
 
@@ -564,6 +546,9 @@ static void ClientThread(std::shared_ptr<ClientConn> c) {
     }
 
     c->alive.store(false);
+    // 收尾顺序：先 shutdown 让写线程的 send 立即返回，再停写线程，最后关 socket
+    ::shutdown(c->sock, SD_BOTH);
+    c->out.Stop();
     {
         std::lock_guard<std::mutex> lk(c->sendMu);
         if (c->sock != INVALID_SOCKET) {
@@ -629,6 +614,7 @@ void AcceptThread() {
         int noDelay = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char*)&noDelay, sizeof(noDelay));
         EnableTcpKeepAlive(s);
+        c->out.Start(s);   // 每条连接一个写线程（SendTo 只入队）
         // 首包（MSG_HELLO）最多等 10 秒：只建连不发数据的连接不能永久占住接收线程
         DWORD hsTimeout = 10000;
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&hsTimeout, sizeof(hsTimeout));

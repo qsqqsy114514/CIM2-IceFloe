@@ -248,6 +248,7 @@ std::string g_fileClipPath;
 bool g_fileClipMove = false;
 std::mutex g_fileBufMu;
 std::string g_filePending;
+std::shared_ptr<ClientConn> g_fileRespConn;   // g_filePending 的来源连接（g_fileBufMu 保护）
 std::mutex g_fileOpMu;
 std::string g_fileOpPending;
 
@@ -259,6 +260,7 @@ std::shared_ptr<ClientConn> g_procConn;
 std::vector<std::shared_ptr<ClientConn>> g_procTargets;
 std::mutex g_procBufMu;
 std::string g_procPending;
+std::shared_ptr<ClientConn> g_procRespConn;   // g_procPending 的来源连接（g_procBufMu 保护）
 
 // 恶搞 / 脱控窗口
 HWND g_prankWnd = nullptr;
@@ -364,6 +366,7 @@ static void DropStudentKey(const std::string& key) {
             }
         }
         conn->Send(MSG_BYE, nullptr, 0);
+        conn->out.Flush(2000);        // 等 BYE 真正发出去再断，避免对端收不到
         conn->alive.store(false);
         shutdown(conn->sock, SD_BOTH);
     }
@@ -391,6 +394,7 @@ void DisconnectAllClients() {
 
     for (auto& t : targets) {
         t.second->Send(MSG_BYE, nullptr, 0);
+        t.second->out.Flush(2000);    // 队列里可能还有别的消息，等 BYE 发完再 shutdown
         shutdown(t.second->sock, SD_SEND);
     }
 

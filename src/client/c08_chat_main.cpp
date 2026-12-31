@@ -343,12 +343,10 @@ static void ShowRemoteMessage(const std::wstring& text) {
 static void ShutdownSession() {
     g_running.store(false);
     if (g_ui) PostMessageW(g_ui, WM_APP_SET_BLOCK, 0, 0);
+    // 只 shutdown 唤醒阻塞在 recv 的网络线程，由网络线程自己关闭 socket 并停写出线程；
+    // 不再在 UI 线程里 closesocket 仍被其他线程使用的句柄。
     std::lock_guard<std::mutex> lk(g_sendMu);
-    if (g_sock != INVALID_SOCKET) {
-        shutdown(g_sock, SD_BOTH);
-        closesocket(g_sock);
-        g_sock = INVALID_SOCKET;
-    }
+    if (g_sock != INVALID_SOCKET) shutdown(g_sock, SD_BOTH);
 }
 
 // ---------------------------------------------------------------------------
@@ -612,6 +610,7 @@ static void NetworkThread() {
         int noDelay = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char*)&noDelay, sizeof(noDelay));
         EnableTcpKeepAlive(s);   // 半开连接（服务端失联/拔网线）由系统保活回收并触发重连
+        g_out.Start(s);          // 本条连接的写线程：所有 SendLocked 走它的队列
 
         PostStatus("状态: 已连接 " + g_serverText);
 
@@ -775,6 +774,10 @@ static void NetworkThread() {
             }
         }
 
+        // 断开收尾：先 shutdown 让写线程的 send 立即失败退出，再停写线程、关 socket。
+        // 清楚顺序，避免写线程还在 send 时关闭句柄。
+        shutdown(s, SD_BOTH);
+        g_out.Stop();
         {
             std::lock_guard<std::mutex> lk(g_sendMu);
             if (g_sock != INVALID_SOCKET) {
@@ -951,14 +954,17 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         }
     }
 
+    // 命令行参数：`客户端.exe /restart <服务端IP> <端口>` 或 `客户端.exe <服务端IP> <端口>`
+    // （服务端投递后下发的运行命令走带参数形式，无需再改写内嵌配置块）
     std::string host;
     int port = 0;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc > 1) {
-        if (_wcsicmp(argv[1], L"/restart") != 0) {
-            host = WideToUtf8(argv[1]);
-            if (argc > 2 && _wcsicmp(argv[2], L"/restart") != 0) port = _wtoi(argv[2]);
+        for (int i = 1; i < argc; ++i) {
+            if (_wcsicmp(argv[i], L"/restart") == 0) continue;
+            if (host.empty()) host = WideToUtf8(argv[i]);
+            else if (port <= 0) port = _wtoi(argv[i]);
         }
     }
     if (argv) LocalFree(argv);

@@ -292,7 +292,6 @@ std::mutex g_localIpMu;
 
 // 反截屏 / 投递方式 / 画质 / 托盘 / 设置
 bool g_antiCapture = true;
-bool g_deployBat = false;      // 默认 curl 直连（与初代一致、已实测可用）
 int g_comdPort = 4988;
 int g_screenInterval = 33;
 int g_screenQuality = 85;
@@ -363,9 +362,8 @@ void SaveSettings() {
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\CIM2Server", 0, nullptr, 0,
                         KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
         return;
-    DWORD ac = g_antiCapture ? 1 : 0, bat = g_deployBat ? 1 : 0;
+    DWORD ac = g_antiCapture ? 1 : 0;
     RegSetValueExW(k, L"AntiCapture", 0, REG_DWORD, (const BYTE*)&ac, sizeof(ac));
-    RegSetValueExW(k, L"DeployBat", 0, REG_DWORD, (const BYTE*)&bat, sizeof(bat));
     RegSetValueExW(k, L"ComdPort", 0, REG_DWORD, (const BYTE*)&g_comdPort, sizeof(DWORD));
     {
         std::string cur;
@@ -385,9 +383,6 @@ void LoadSettings() {
     DWORD v = 0, sz = sizeof(v), type = 0;
     if (RegQueryValueExW(k, L"AntiCapture", nullptr, &type, (BYTE*)&v, &sz) == ERROR_SUCCESS)
         g_antiCapture = v != 0;
-    sz = sizeof(v);
-    if (RegQueryValueExW(k, L"DeployBat", nullptr, &type, (BYTE*)&v, &sz) == ERROR_SUCCESS)
-        g_deployBat = v != 0;
     sz = sizeof(v);
     if (RegQueryValueExW(k, L"ComdPort", nullptr, &type, (BYTE*)&v, &sz) == ERROR_SUCCESS)
         if (v > 0 && v <= 65535) g_comdPort = (int)v;
