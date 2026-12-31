@@ -213,11 +213,11 @@ LRESULT CALLBACK StubbornProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SYSCOMMAND: {
         UINT cmd = (UINT)wp & 0xFFF0;
         if (cmd == SC_CLOSE) {
-            MessageBoxW(h, L"拦截：禁止关闭窗口", L"提示", MB_OK | MB_ICONWARNING);
+            TopMostMessageBox(h, L"拦截：禁止关闭窗口", L"提示", MB_OK | MB_ICONWARNING);
             return 0;
         }
         if (cmd == SC_MINIMIZE) {
-            MessageBoxW(h, L"拦截：这个窗口也不许最小化", L"提示", MB_OK | MB_ICONWARNING);
+            TopMostMessageBox(h, L"拦截：这个窗口也不许最小化", L"提示", MB_OK | MB_ICONWARNING);
             return 0;
         }
         break;
@@ -448,8 +448,8 @@ void FakeErrorThread() {
     };
     for (int i = 0; i < 3 && g_running.load(); ++i) {
         Sleep(1000);
-        MessageBoxW(nullptr, msgs[i], L"系统错误",
-                    MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+        TopMostMessageBox(nullptr, msgs[i], L"系统错误",
+                          MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
     }
 }
 

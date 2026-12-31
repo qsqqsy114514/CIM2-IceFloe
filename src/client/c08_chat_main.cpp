@@ -1040,7 +1040,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         wc.hbrBackground = cd.brush;
         wc.lpszClassName = cd.name;
         if (!RegisterClassExW(&wc)) {
-            MessageBoxW(nullptr, L"IceFloe 窗口类注册失败", L"错误", MB_ICONERROR);
+            TopMostMessageBox(nullptr, L"IceFloe 窗口类注册失败", L"错误", MB_ICONERROR);
             WSACleanup();
             Gdiplus::GdiplusShutdown(gdipToken);
             return 1;
@@ -1051,7 +1051,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT,
         460, 200, nullptr, nullptr, inst, nullptr);
     if (!g_ui) {
-        MessageBoxW(nullptr, L"IceFloe 窗口创建失败", L"错误", MB_ICONERROR);
+        TopMostMessageBox(nullptr, L"IceFloe 窗口创建失败", L"错误", MB_ICONERROR);
         WSACleanup();
         Gdiplus::GdiplusShutdown(gdipToken);
         return 1;

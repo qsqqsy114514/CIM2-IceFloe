@@ -53,6 +53,7 @@
 
 #include "src/fx/fx_api.h"
 #include "src/core/outbox.h"
+#include "src/core/topmost_msgbox.h"   // 置顶 MessageBox（CBT Hook + 子类化，与两个服务端同一实现）
 #include "protocol.h"
 #include <atomic>
 #include <cstdio>

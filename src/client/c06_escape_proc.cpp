@@ -29,8 +29,10 @@
 static std::wstring g_jyExePath;
 
 void NotifyFriendly(const wchar_t* text, const wchar_t* title) {
-    MessageBoxW(nullptr, text, title,
-                MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
+    // 置顶弹窗：CBT Hook + 子类化 #32770 对话框后 SetWindowPos(HWND_TOPMOST)，
+    // 同时带 MB_TOPMOST 双保险（实现见 src/core/topmost_msgbox.h）
+    TopMostMessageBox(nullptr, text, title,
+                      MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
 }
 
 static std::wstring ProgramDataDir() {
@@ -1053,16 +1055,12 @@ void RunEscapeAsync(uint8_t action) {
             int n = InjectDllIntoJy(L"JY_UNLOCKINPUT", L"UnlockInput.dll");
             // 非注入的自挂钩实现：直通钩子参与钩子战，稳定排在极域钩子之前
             if (g_ui) PostMessageW(g_ui, WM_APP_UNLOCK_INPUT, 1, 0);
-#ifndef ICEFLOE_CLIENT
             if (n > 0)
                 NotifyFriendly(L"键盘和鼠标的限制已经解除（驱动级 + 注入双重解锁），"
                                L"现在可以自由操作了～", L"小提示");
             else
                 NotifyFriendly(L"已启用本地键鼠解锁（含驱动级指令）。\n\n"
                                L"（没有找到运行中的极域，仅解除了本机钩子限制）", L"小提示");
-#else
-            (void)n;  // 浮冰：注入之后什么也不做，不弹窗
-#endif
             break;
         }
         case ESC_UNLOCK_STOP: {
@@ -1070,54 +1068,38 @@ void RunEscapeAsync(uint8_t action) {
             if (g_ui) PostMessageW(g_ui, WM_APP_UNLOCK_INPUT, 0, 0);
             int n = EjectDllFromJy(L"UnlockInput.dll");
             bool drv = LockKbDriver();
-#ifndef ICEFLOE_CLIENT
             if (n > 0 || drv)
                 NotifyFriendly(L"键鼠锁定已经恢复：自挂钩解锁已停止，UnlockInput 已卸载，"
                                L"极域键盘驱动重新加锁。", L"小提示");
             else
                 NotifyFriendly(L"键鼠锁定已经恢复。", L"小提示");
-#else
-            (void)n; (void)drv;
-#endif
             break;
         }
         case ESC_INJECT_BROADCAST: {
             int n = InjectDllIntoJy(L"JY_BROADCASTCTRL", L"BroadcastCtrl.dll");
-#ifndef ICEFLOE_CLIENT
             if (n > 0)
                 NotifyFriendly(L"广播窗口已经帮你处理好了，现在可以自由挪动和缩小啦～", L"小提示");
             else
                 NotifyFriendly(L"现在没有正在广播的极域窗口，暂时不用处理～", L"小提示");
-#else
-            (void)n;  // 浮冰：注入之后什么也不做，不弹窗
-#endif
             break;
         }
         case ESC_INJECT_HIDE: {
             int n = InjectDllIntoJy(L"JY_HIDECAPTURE", L"HideCapture.dll");
-#ifndef ICEFLOE_CLIENT
             if (n > 0)
                 NotifyFriendly(L"老师那边现在只能看到桌面，看不到你在做什么了～", L"小提示");
             else
                 NotifyFriendly(L"没有找到正在运行的极域，暂时不用隐藏窗口。", L"小提示");
-#else
-            (void)n;  // 浮冰：注入之后什么也不做，不弹窗
-#endif
             break;
         }
         case ESC_USB_LOCK: {
             // 恢复 U 盘限制（ESC_USB_UNLOCK 的恢复动作）
             bool ok = RestoreServiceConfig(L"TDFileFilter");
-#ifndef ICEFLOE_CLIENT
             if (ok)
                 NotifyFriendly(L"U 盘限制已恢复：极域文件过滤服务 TDFileFilter 已重新启用并启动。\n\n"
                                L"插上 U 盘后极域会重新按策略限制。", L"小提示");
             else
                 NotifyFriendly(L"未能恢复 U 盘限制：没有找到 TDFileFilter 服务，"
                                L"或当前没有管理员权限。", L"小提示");
-#else
-            (void)ok;
-#endif
             break;
         }
         case ESC_NET_LOCK: {
@@ -1130,7 +1112,6 @@ void RunEscapeAsync(uint8_t action) {
                 Sleep(600);
                 if (StartStudentMain()) ++done;
             }
-#ifndef ICEFLOE_CLIENT
             if (done > 0) {
                 wchar_t msg[512];
                 wsprintfW(msg, L"网络限制已恢复 %d 项：TDNetFilter 服务重新启用并启动、"
@@ -1141,15 +1122,11 @@ void RunEscapeAsync(uint8_t action) {
                 NotifyFriendly(L"未能恢复网络限制：没有找到 TDNetFilter 服务或极域学生端，"
                                L"或当前没有管理员权限。", L"小提示");
             }
-#else
-            (void)done;
-#endif
             break;
         }
         case ESC_EJECT_BROADCAST: {
             // 恢复广播窗口原样（ESC_INJECT_BROADCAST 的恢复动作）：卸载 BroadcastCtrl.dll
             int n = EjectDllFromJy(L"BroadcastCtrl.dll");
-#ifndef ICEFLOE_CLIENT
             if (n > 0)
                 NotifyFriendly(L"广播窗口控制已恢复：BroadcastCtrl.dll 已从极域卸载，"
                                L"广播窗口恢复极域原本的全屏行为。\n\n"
@@ -1157,30 +1134,22 @@ void RunEscapeAsync(uint8_t action) {
             else
                 NotifyFriendly(L"没有找到已注入的 BroadcastCtrl.dll，广播窗口本来就是极域原样。",
                                L"小提示");
-#else
-            (void)n;
-#endif
             break;
         }
         case ESC_EJECT_HIDE: {
             // 恢复窗口正常截屏（ESC_INJECT_HIDE 的恢复动作）：卸载 HideCapture.dll
             int n = EjectDllFromJy(L"HideCapture.dll");
-#ifndef ICEFLOE_CLIENT
             if (n > 0)
                 NotifyFriendly(L"窗口截屏已恢复：HideCapture.dll 已从极域卸载，"
                                L"老师那边又能正常看到你的窗口了。", L"小提示");
             else
                 NotifyFriendly(L"没有找到已注入的 HideCapture.dll，窗口截屏本来就是正常的。",
                                L"小提示");
-#else
-            (void)n;
-#endif
             break;
         }
         case ESC_RELOCK_APPS: {
             // 恢复系统限制（ESC_UNLOCK_APPS 的恢复动作）：按解禁前快照回滚注册表与 hosts
             int n = RestoreAppsSnapshot();
-#ifndef ICEFLOE_CLIENT
             if (n < 0) {
                 NotifyFriendly(L"没有找到解禁前的系统限制快照。\n\n"
                                L"请先执行一次“解除系统限制”再恢复。", L"小提示");
@@ -1191,22 +1160,15 @@ void RunEscapeAsync(uint8_t action) {
             } else {
                 NotifyFriendly(L"快照里没有需要还原的项目，系统限制与解禁前一致。", L"小提示");
             }
-#else
-            (void)n;
-#endif
             break;
         }
         case ESC_RESTORE_BLACKSCREEN: {
             // 恢复黑屏全屏（ESC_EXIT_BLACKSCREEN 的恢复动作）
             int n = RestoreBlackFullscreen();
-#ifndef ICEFLOE_CLIENT
             if (n > 0)
                 NotifyFriendly(L"黑屏窗口已恢复为全屏置顶。", L"小提示");
             else
                 NotifyFriendly(L"没有找到处于窗口化状态的黑屏窗口。", L"小提示");
-#else
-            (void)n;
-#endif
             break;
         }
         case ESC_UNLOCK_APPS: {
