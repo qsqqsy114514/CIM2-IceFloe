@@ -12,7 +12,7 @@ send_jy_blackscreen.py —— 给指定学生机单播极域「黑屏」测试�
 本脚本只负责触发黑屏；画面验证用 fake_server.py 取 JPEG 帧，或直接看学生机。
 测试结束请用 win/end_black_screen 销毁黑屏窗口，或用 win/restart_jy_student 重启极域。
 
-依赖：本机存在极域逆向控制台 jy_attack（默认 D:\\极域逆向\\jy_attack，
+依赖：本机存在极域逆向控制台 jy_attack（默认 D:\\极域系列\\极域逆向\\01_工具与套件\\极域控制台，
 可用 --jy-dir 或环境变量 JY_ATTACK_DIR 指定），仅借用其中的 actions.sysctl 组包。
 
 用法:
@@ -30,7 +30,7 @@ import time
 def main():
     ap = argparse.ArgumentParser(description="单播发送极域黑屏测试包")
     ap.add_argument("targets", nargs="+", help="学生机 IP")
-    ap.add_argument("--jy-dir", default=os.environ.get("JY_ATTACK_DIR", r"D:\极域逆向\jy_attack"))
+    ap.add_argument("--jy-dir", default=os.environ.get("JY_ATTACK_DIR", r"D:\极域系列\极域逆向\01_工具与套件\极域控制台"))
     ap.add_argument("--timeout", type=int, default=120, help="黑屏超时秒（本地计时）")
     ap.add_argument("--lock-input", action="store_true", help="同时锁定学生键鼠（默认不锁）")
     ap.add_argument("--no-local-timer", action="store_true",

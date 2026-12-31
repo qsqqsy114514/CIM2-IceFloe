@@ -111,7 +111,7 @@ PutU32(pkt, (uint32_t)std::rand());
 
 ---
 
-## 4. `jy_attack`（D:\极域逆向\jy_attack，极域控制台）有没有同样问题？
+## 4. `jy_attack`（D:\极域系列\极域逆向\01_工具与套件\极域控制台，极域控制台）有没有同样问题？
 
 ### 4.1 结论：**没有同一个 bug**
 
@@ -179,7 +179,7 @@ guid = os.urandom(16) if guid is None else guid
 
 ```python
 import os, socket, sys
-sys.path.insert(0, r"D:\极域逆向\jy_attack")
+sys.path.insert(0, r"D:\极域系列\极域逆向\01_工具与套件\极域控制台")
 from core import protocol as P
 
 TARGET = "192.168.75.129"      # 学生机
@@ -207,6 +207,6 @@ s.sendto(pkt3, (TARGET, 4988))
 ---
 
 **相关文件**
-- 修复代码：`D:/CIM2_IceFloe/src/cim2/s06_deploy_http.cpp`（`FreshGuid16()` / `BuildComd()`）
-- 修复记录：`D:/CIM2_IceFloe/修复说明.md` 末尾追加节
-- 极域控制台源码：`D:/极域逆向/jy_attack/core/protocol.py`、`actions/delivery.py`
+- 修复代码：`D:/极域系列/CIM2_IceFloe/src/cim2/s06_deploy_http.cpp`（`FreshGuid16()` / `BuildComd()`）
+- 修复记录：`D:/极域系列/CIM2_IceFloe/修复说明.md` 末尾追加节
+- 极域控制台源码：`D:/极域系列/极域逆向/01_工具与套件/极域控制台/core/protocol.py`、`actions/delivery.py`

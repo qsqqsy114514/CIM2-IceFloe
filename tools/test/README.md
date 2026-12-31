@@ -88,6 +88,6 @@ build.bat
 
 ## 注意事项
 
-- `send_jy_blackscreen.py` 依赖本机极域逆向工具 `jy_attack`（默认 `D:\极域逆向\jy_attack`），可通过 `--jy-dir` 或环境变量 `JY_ATTACK_DIR` 改路径。
+- `send_jy_blackscreen.py` 依赖本机极域逆向工具 `jy_attack`（默认 `D:\极域系列\极域逆向\01_工具与套件\极域控制台`），可通过 `--jy-dir` 或环境变量 `JY_ATTACK_DIR` 改路径。
 - VMware 的 `vmrun captureScreen` 需要 guest 账号密码，无法使用时用 `fake_server.py` 取 JPEG 帧观察学生机画面。
 - 测试结束后务必用 `end_black_screen` / `restart_jy_student` 清理学生机黑屏，并删除临时的内嵌了 6600 回连地址的客户端副本。
