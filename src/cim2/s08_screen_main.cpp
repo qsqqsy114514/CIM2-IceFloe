@@ -61,6 +61,91 @@ static void ToggleScreenOption(int id) {
                 false);
 }
 
+// 新帧分发：网络线程只存放最新一帧 JPEG 并 PostMessage，解码和绘制都在 UI 线程做。
+// 收包线程不再被 JPEG 解码卡住；来不及显示的旧帧被直接覆盖，画面始终追最新帧。
+static std::mutex g_frQMu;
+static std::string g_frQJpeg;
+static bool g_frPosted = false;
+static int g_scrFrameW = 0, g_scrFrameH = 0;   // 最近一帧像素尺寸（g_frameMu 保护）
+
+void QueueScreenFrame(const std::string& jpeg) {
+    HWND wnd = g_screenWnd;
+    if (!wnd || !IsWindowVisible(wnd)) return;
+    bool post = false;
+    {
+        std::lock_guard<std::mutex> lk(g_frQMu);
+        g_frQJpeg.assign(jpeg);
+        if (!g_frPosted) {
+            g_frPosted = true;
+            post = true;
+        }
+    }
+    if (post) PostMessageW(wnd, WM_APP_FRAME, 0, 0);
+}
+
+static HBITMAP DecodeJpegBmp(const std::string& data) {
+    if (data.empty()) return nullptr;
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, data.size());
+    if (!hg) return nullptr;
+    void* p = GlobalLock(hg);
+    if (!p) { GlobalFree(hg); return nullptr; }
+    std::memcpy(p, data.data(), data.size());
+    GlobalUnlock(hg);
+    IStream* stm = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(hg, TRUE, &stm))) {
+        GlobalFree(hg);
+        return nullptr;
+    }
+    HBITMAP bmp = nullptr;
+    {
+        Gdiplus::Bitmap img(stm, FALSE);
+        if (img.GetLastStatus() == Gdiplus::Ok)
+            img.GetHBITMAP(Gdiplus::Color(0, 0, 0), &bmp);
+    }
+    stm->Release();
+    return bmp;
+}
+
+// 画布双缓冲（复用，仅窗口尺寸变化时重建）
+static HDC g_sBackDc = nullptr;
+static HBITMAP g_sBackBmp = nullptr;
+static int g_sBackW = 0, g_sBackH = 0;
+
+static void ReleaseScreenBackBuffer() {
+    if (g_sBackDc) { DeleteDC(g_sBackDc); g_sBackDc = nullptr; }
+    if (g_sBackBmp) { DeleteObject(g_sBackBmp); g_sBackBmp = nullptr; }
+    g_sBackW = g_sBackH = 0;
+}
+
+// 窗口高度跟随画面长宽比：画面区正好铺满工具栏以下整个客户区，不留上下/左右黑边。
+static bool g_scrFitting = false;
+static void FitWindowToFrame(HWND h) {
+    if (g_scrFitting || !h || IsZoomed(h) || IsIconic(h)) return;
+    int fw = 0, fh = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_frameMu);
+        fw = g_scrFrameW;
+        fh = g_scrFrameH;
+    }
+    if (fw <= 0 || fh <= 0) return;
+    RECT rc{};
+    GetClientRect(h, &rc);
+    if (rc.right < Dp(240)) return;
+    int barH = Dp(kScreenToolbarH);
+    int imgH = (int)((long long)rc.right * fh / fw);
+    if (imgH < Dp(160)) imgH = Dp(160);
+    int wantClientH = barH + imgH;
+    if (rc.bottom == wantClientH) return;
+    DWORD style = (DWORD)GetWindowLongPtrW(h, GWL_STYLE);
+    DWORD ex = (DWORD)GetWindowLongPtrW(h, GWL_EXSTYLE);
+    RECT want{0, 0, rc.right, wantClientH};
+    AdjustWindowRectEx(&want, style, FALSE, ex);
+    g_scrFitting = true;
+    SetWindowPos(h, nullptr, 0, 0, want.right - want.left, want.bottom - want.top,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    g_scrFitting = false;
+}
+
 LRESULT CALLBACK ScreenProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -88,6 +173,7 @@ LRESULT CALLBACK ScreenProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_scrSetBtn)
             MoveWindow(g_scrSetBtn, Dp(366), Dp(8), Dp(110), Dp(28), TRUE);
         InvalidateRect(h, nullptr, FALSE);
+        if (!g_scrFitting) FitWindowToFrame(h);
         return 0;
     case WM_DRAWITEM:
         DrawModernButton((const DRAWITEMSTRUCT*)lp);
@@ -102,9 +188,35 @@ LRESULT CALLBACK ScreenProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         break;
-    case WM_APP_FRAME:
-        InvalidateRect(h, nullptr, FALSE);
+    case WM_APP_FRAME: {
+        std::string jpeg;
+        {
+            std::lock_guard<std::mutex> lk(g_frQMu);
+            jpeg.swap(g_frQJpeg);
+            g_frPosted = false;
+        }
+        if (!jpeg.empty()) {
+            HBITMAP bmp = DecodeJpegBmp(jpeg);
+            if (bmp) {
+                BITMAP bm{};
+                GetObjectW(bmp, sizeof(bm), &bm);
+                bool sizeChanged = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_frameMu);
+                    if (g_frameBmp) DeleteObject(g_frameBmp);
+                    g_frameBmp = bmp;
+                    if (g_scrFrameW != bm.bmWidth || g_scrFrameH != bm.bmHeight) {
+                        g_scrFrameW = bm.bmWidth;
+                        g_scrFrameH = bm.bmHeight;
+                        sizeChanged = true;
+                    }
+                }
+                if (sizeChanged) FitWindowToFrame(h);
+                InvalidateRect(h, nullptr, FALSE);
+            }
+        }
         return 0;
+    }
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(h, &ps);
@@ -116,12 +228,17 @@ LRESULT CALLBACK ScreenProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
-        // 双缓冲：全部画到内存位图后一次性 BitBlt，避免“先刷黑再贴图”造成的逐帧闪烁
-        HDC mem = CreateCompatibleDC(dc);
-        HBITMAP buf = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
-        HGDIOBJ oldBuf = SelectObject(mem, buf);
+        if (!g_sBackDc || g_sBackW != rc.right || g_sBackH != rc.bottom) {
+            ReleaseScreenBackBuffer();
+            g_sBackDc = CreateCompatibleDC(dc);
+            g_sBackBmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+            SelectObject(g_sBackDc, g_sBackBmp);
+            g_sBackW = rc.right;
+            g_sBackH = rc.bottom;
+        }
+        HDC mem = g_sBackDc;
 
-        // 顶部工具栏浅色，下面画面区域黑色
+        // 顶部工具栏浅色，下面画面区域黑色；画面直接铺满工具栏以下全部客户区
         int top = Dp(kScreenToolbarH);
         HBRUSH toolbarBg = CreateSolidBrush(kHeader);
         RECT tb{0, 0, rc.right, top};
@@ -143,6 +260,7 @@ LRESULT CALLBACK ScreenProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     int cw = rc.right - rc.left;
                     int ch = rc.bottom - top;
                     if (cw > 0 && ch > 0) {
+                        // 窗口已按画面比例自动对齐，下面等比计算在最大/手动拖动异常比例时兜底
                         double imgA = (double)bm.bmWidth / bm.bmHeight;
                         double winA = (double)cw / (double)ch;
                         int dw, dh;
@@ -171,10 +289,6 @@ LRESULT CALLBACK ScreenProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, oldBuf);
-        DeleteObject(buf);
-        DeleteDC(mem);
-
         EndPaint(h, &ps);
         return 0;
     }
@@ -251,6 +365,11 @@ LRESULT CALLBACK ScreenProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             uint8_t flags = 0;
             SendTo(c, MSG_INPUT_CONFIG, &flags, 1);
         }
+        {
+            std::lock_guard<std::mutex> lk(g_frQMu);
+            g_frQJpeg.clear();
+            g_frPosted = false;
+        }
         g_controlEnabled = false;
         g_blockLocal = false;
         UpdateScreenOptions();
@@ -258,6 +377,12 @@ LRESULT CALLBACK ScreenProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DESTROY:
+        ReleaseScreenBackBuffer();
+        {
+            std::lock_guard<std::mutex> lk(g_frQMu);
+            g_frQJpeg.clear();
+            g_frPosted = false;
+        }
         g_screenWnd = nullptr;
         g_scrCtrlBtn = nullptr;
         g_scrBlockBtn = nullptr;
@@ -277,7 +402,7 @@ static void EnsureScreenWindow() {
         return;
     }
     g_screenWnd = CreateWindowExW(0, L"CIM2Screen", L"CIM2 屏幕监视",
-        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
         Dp(1100), Dp(700), g_main, nullptr, g_inst, nullptr);
     if (!g_screenWnd) return;
     EnableDarkTitleBar(g_screenWnd);
@@ -413,6 +538,7 @@ void HandleMainCommand(int id) {
         PutU32(payload, (uint32_t)g_screenInterval);
         PutU32(payload, (uint32_t)g_screenQuality);
         PutU32(payload, (uint32_t)g_screenMaxW);
+        PutU32(payload, (uint32_t)g_screenMaxH);
         SendTo(c, MSG_SCREEN_START, payload.data(), payload.size());
         {
             uint8_t flags = g_blockLocal ? 3 : 0;

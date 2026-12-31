@@ -28,6 +28,7 @@
 //
 
 #include "icefloe_app.h"
+#include "src/core/screen_quality.h"
 
 // 输入提示弹窗（复用 PromptTextEx；按用途记住上次输入）
 // ---------------------------------------------------------------------------
@@ -44,25 +45,137 @@ std::wstring PromptInput(HWND owner, const wchar_t* title,
 // ---------------------------------------------------------------------------
 // 屏幕监视窗口
 // ---------------------------------------------------------------------------
-// 屏幕画质预设：0=高(1080p/30fps) 1=中(1600/15fps) 2=低(1280/8fps) -1=自定义
-std::atomic<int> g_scrPreset{0};
-int g_scrIv = 33, g_scrQ = 85, g_scrMw = 1920;   // 自定义挡参数
+// 画面参数：画质档 + 帧率档 + 宽度上限档（见 src/core/screen_quality.h）。
+// 选档即生效，不再有需要手填的“帧间隔 / 质量 / 最大宽”无极参数。
+std::atomic<int> g_scrQTier{1};       // 默认：高清 1600×900
+std::atomic<int> g_scrFpsTier{3};     // 默认：30 fps（索引见 ScrFpsTiers）
+std::atomic<int> g_scrWidthCap{0};    // 默认：跟随画质档
+int g_scrIv = 33, g_scrQ = 80, g_scrMw = 1600, g_scrMh = 900;   // 最近一次换算结果
 
-void ScreenPresetParams(int& interval, int& quality, int& maxW) {
-    int p = g_scrPreset.load();
-    if (p == -1) { interval = g_scrIv; quality = g_scrQ; maxW = g_scrMw; }
-    else if (p == 1) { interval = 66;  quality = 65; maxW = 1600; }
-    else if (p == 2) { interval = 125; quality = 50; maxW = 1280; }
-    else { interval = 33; quality = 85; maxW = 1920; }   // 默认：高
+void ScreenPresetParams(int& interval, int& quality, int& maxW, int& maxH) {
+    int nfps = 0;
+    const int* fps = cim::ScrFpsTiers(nfps);
+    int fi = g_scrFpsTier.load();
+    if (fi < 0 || fi >= nfps) fi = 3;
+    interval = 1000 / fps[fi];
+    cim::ScrResolve(g_scrQTier.load(), g_scrWidthCap.load(), maxW, maxH, quality);
+    g_scrIv = interval;
+    g_scrQ = quality;
+    g_scrMw = maxW;
+    g_scrMh = maxH;
 }
 
-void SendScreenParams(int interval, int quality, int maxW) {
-    if (!g_scrConn) return;
+void SendScreenParams(int interval, int quality, int maxW, int maxH) {
+    auto c = g_scrConn;
+    if (!c) return;
     std::string p;
     PutU32(p, (uint32_t)interval);
     PutU32(p, (uint32_t)quality);
     PutU32(p, (uint32_t)maxW);
-    g_scrConn->Send(MSG_SCREEN_START, p.data(), p.size());
+    PutU32(p, (uint32_t)maxH);
+    c->Send(MSG_SCREEN_START, p.data(), p.size());
+}
+
+// 屏幕窗口共享状态（定义放在本文件，s04_tcp 只调用 QueueScreenFrame）
+HWND g_scrWnd = nullptr;
+std::shared_ptr<ClientConn> g_scrConn;
+std::string g_scrIp;
+HBITMAP g_scrBmp = nullptr;
+std::mutex g_scrMu;
+std::atomic<bool> g_scrControl{false};   // 接管键鼠（把监视窗口内的事件下发远端）
+std::atomic<bool> g_scrBlock{false};     // 屏蔽远端本地键鼠（学生端 LL 钩子）
+RECT g_scrImgRect{0, 0, 0, 0};           // 画面在窗口内的实际绘制区域（WM_PAINT 更新）
+static int g_scrFrameW = 0, g_scrFrameH = 0;   // 最近一帧的像素尺寸（g_scrMu 保护）
+
+// 帧分发：网络线程只把最新 JPEG 放进槽位 + PostMessage，解码与绘制都在 UI 线程做。
+// 这样收包线程不会被解码拖住（否则 30fps 时输入/其它消息会被延迟），
+// 来不及处理的旧帧直接覆盖丢弃，画面始终追最新帧。
+static std::mutex g_scrFrameMu;
+static std::string g_scrPendingJpeg;
+static bool g_scrFramePosted = false;
+
+void QueueScreenFrame(const std::string& key, const std::string& jpeg) {
+    HWND wnd = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_scrMu);
+        if (!g_scrWnd || g_scrIp != key) return;
+        wnd = g_scrWnd;
+    }
+    bool post = false;
+    {
+        std::lock_guard<std::mutex> lk(g_scrFrameMu);
+        g_scrPendingJpeg.assign(jpeg);
+        if (!g_scrFramePosted) {
+            g_scrFramePosted = true;
+            post = true;
+        }
+    }
+    if (post && wnd) PostMessageW(wnd, WM_APP_FRAME, 0, 0);
+}
+
+static HBITMAP DecodeJpegBmp(const std::string& data) {
+    if (data.empty()) return nullptr;
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, data.size());
+    if (!h) return nullptr;
+    void* p = GlobalLock(h);
+    if (!p) { GlobalFree(h); return nullptr; }
+    memcpy(p, data.data(), data.size());
+    GlobalUnlock(h);
+    IStream* st = nullptr;
+    if (CreateStreamOnHGlobal(h, TRUE, &st) != S_OK) { GlobalFree(h); return nullptr; }
+    HBITMAP hb = nullptr;
+    {
+        Gdiplus::Bitmap* bmp = Gdiplus::Bitmap::FromStream(st);
+        if (bmp) {
+            if (bmp->GetLastStatus() == Gdiplus::Ok)
+                bmp->GetHBITMAP(Gdiplus::Color(0, 0, 0), &hb);
+            delete bmp;
+        }
+    }
+    st->Release();
+    return hb;
+}
+
+// 画布双缓冲（只在尺寸变化时重建，不再每帧 CreateCompatibleBitmap）
+static HDC g_scrBackDc = nullptr;
+static HBITMAP g_scrBackBmp = nullptr;
+static int g_scrBackW = 0, g_scrBackH = 0;
+
+static void ReleaseBackBuffer() {
+    if (g_scrBackDc) { DeleteDC(g_scrBackDc); g_scrBackDc = nullptr; }
+    if (g_scrBackBmp) { DeleteObject(g_scrBackBmp); g_scrBackBmp = nullptr; }
+    g_scrBackW = g_scrBackH = 0;
+}
+
+// 让窗口高度跟着画面长宽比走：画面区宽度 = 客户区宽度，无左右/上下黑边留白。
+// 画面尺寸变化（首帧 / 换画质档）或用户拖动改变窗口宽度时调用。
+static bool g_scrFitting = false;
+static void FitWindowToFrame(HWND h) {
+    if (g_scrFitting || !h || IsZoomed(h) || IsIconic(h)) return;
+    int fw = 0, fh = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_scrMu);
+        fw = g_scrFrameW;
+        fh = g_scrFrameH;
+    }
+    if (fw <= 0 || fh <= 0) return;
+    RECT rc;
+    GetClientRect(h, &rc);
+    if (rc.right < Dp(240)) return;
+    int barH = Dp(42);
+    int imgH = (int)((long long)rc.right * fh / fw);
+    if (imgH < Dp(160)) imgH = Dp(160);
+    int wantClientH = barH + imgH;
+    if (rc.bottom == wantClientH) return;
+
+    DWORD style = (DWORD)GetWindowLongPtrW(h, GWL_STYLE);
+    DWORD ex = (DWORD)GetWindowLongPtrW(h, GWL_EXSTYLE);
+    RECT want{0, 0, rc.right, wantClientH};
+    AdjustWindowRectEx(&want, style, FALSE, ex);
+    g_scrFitting = true;
+    SetWindowPos(h, nullptr, 0, 0, want.right - want.left, want.bottom - want.top,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    g_scrFitting = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -121,91 +234,123 @@ static void ApplyInputConfig() {
     c->Send(MSG_INPUT_CONFIG, &flags, 1);
 }
 
+// 控制条按钮：与主界面同风格的自绘开关按钮（不再是系统默认样式的复选框）
+static void DrawScreenToggle(const DRAWITEMSTRUCT* d) {
+    bool on = (d->CtlID == 3211) ? g_scrControl.load() : g_scrBlock.load();
+    bool disabled = (d->CtlID == 3212) && !g_scrControl.load();
+    bool pressed = (d->itemState & ODS_SELECTED) != 0;
+    COLORREF fill = on ? (pressed ? kAccentD : kAccent) : (pressed ? kBorder : kCard2);
+    COLORREF border = on ? kAccentD : kBorder;
+    COLORREF text = disabled ? kMuted : (on ? RGB(255, 255, 255) : kText);
+    DrawRounded(d->hDC, d->rcItem, Dp(8), fill, border, 1);
+    wchar_t buf[64] = {0};
+    GetWindowTextW(d->hwndItem, buf, 64);
+    std::wstring label = std::wstring(buf) + (on ? L" · 开" : L" · 关");
+    SetBkMode(d->hDC, TRANSPARENT);
+    SetTextColor(d->hDC, text);
+    HGDIOBJ old = SelectObject(d->hDC, g_fontUI);
+    RECT tr = d->rcItem;
+    DrawTextW(d->hDC, label.c_str(), -1, &tr,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(d->hDC, old);
+}
+
 LRESULT CALLBACK ScreenProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
         if (g_antiCapture) SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
-        // 控制条：键鼠接管 / 屏蔽远端本地键鼠（画质参数在主界面「设置」里调）
+        // 控制条：两个自绘开关按钮（与主界面按钮同风格）
         CreateWindowExW(0, L"BUTTON", L"接管键鼠",
-            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0,
             h, (HMENU)3211, g_inst, nullptr);
         CreateWindowExW(0, L"BUTTON", L"屏蔽本地键鼠",
-            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0,
             h, (HMENU)3212, g_inst, nullptr);
         EnumChildWindows(h, SetFontChildProc, (LPARAM)g_fontUI);
+        EnableWindow(GetDlgItem(h, 3212), FALSE);   // 未接管时不可屏蔽
         if (g_scrConn) {
-            int iv, q, mw;
-            ScreenPresetParams(iv, q, mw);
-            SendScreenParams(iv, q, mw);
+            int iv, q, mw, mh;
+            ScreenPresetParams(iv, q, mw, mh);
+            SendScreenParams(iv, q, mw, mh);
         }
         SendMessageW(h, WM_SIZE, 0, 0);
         SetTimer(h, 1, 15, nullptr);
         return 0;
     }
     case WM_SIZE: {
-        // 顶部控制条布局：[接管键鼠][屏蔽本地键鼠]
+        // 顶部控制条布局 + 画面区高度跟随画面比例（避免上下/左右留白）
         RECT rc;
         GetClientRect(h, &rc);
-        int barH = Dp(34);
-        int y = (barH - Dp(26)) / 2;
-        MoveWindow(GetDlgItem(h, 3211), Dp(8), y, Dp(110), Dp(26), TRUE);
-        MoveWindow(GetDlgItem(h, 3212), Dp(126), y, Dp(150), Dp(26), TRUE);
+        int barH = Dp(42);
+        int bh = Dp(28);
+        int y = (barH - bh) / 2;
+        MoveWindow(GetDlgItem(h, 3211), Dp(10), y, Dp(150), bh, TRUE);
+        MoveWindow(GetDlgItem(h, 3212), Dp(168), y, Dp(190), bh, TRUE);
+        InvalidateRect(h, nullptr, FALSE);
+        if (!g_scrFitting) FitWindowToFrame(h);
         return 0;
+    }
+    case WM_DRAWITEM: {
+        const DRAWITEMSTRUCT* d = (const DRAWITEMSTRUCT*)lp;
+        if (d && (d->CtlID == 3211 || d->CtlID == 3212)) {
+            DrawScreenToggle(d);
+            return TRUE;
+        }
+        break;
     }
     case WM_ERASEBKGND:
         return 1;
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLORBTN: {
-        // 顶部控制条复选框文字融入窗口底色
-        HDC dc = (HDC)wp;
-        SetTextColor(dc, kText);
-        SetBkColor(dc, kBg);
-        return (LRESULT)(g_brushBg ? g_brushBg : g_brushCard);
-    }
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(h, &ps);
         RECT rc;
         GetClientRect(h, &rc);
-        int barH = Dp(34);
-        // 双缓冲：先画到内存位图再一次性 Blt，避免闪烁
-        HDC mem = CreateCompatibleDC(dc);
-        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
-        HGDIOBJ oldBmp = SelectObject(mem, bmp);
-        // 全窗口统一浅色底，画面区是一张圆角卡片
-        RECT full{0, 0, rc.right, rc.bottom};
-        FillRect(mem, &full, g_brushBg ? g_brushBg : g_brushCard);
-        RECT card{Dp(8), barH + Dp(4), rc.right - Dp(8), rc.bottom - Dp(8)};
-        DrawRounded(mem, card, Dp(8), kCard, kBorder, 1);
-        RECT imgRc{card.left + Dp(8), card.top + Dp(8),
-                   card.right - Dp(8), card.bottom - Dp(8)};
-        // 整段取帧 + 绘制都持 g_scrMu：网络线程替换位图时必须等这次绘制结束，
-        // 不会出现 HBITMAP 在 StretchBlt 中途被 DeleteObject 的释放后使用。
+        if (rc.right <= 0 || rc.bottom <= 0) { EndPaint(h, &ps); return 0; }
+
+        // 双缓冲：画布位图复用，只在窗口尺寸变化时重建，避免每帧分配 + 闪烁
+        if (!g_scrBackDc || g_scrBackW != rc.right || g_scrBackH != rc.bottom) {
+            ReleaseBackBuffer();
+            g_scrBackDc = CreateCompatibleDC(dc);
+            g_scrBackBmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+            SelectObject(g_scrBackDc, g_scrBackBmp);
+            g_scrBackW = rc.right;
+            g_scrBackH = rc.bottom;
+        }
+        HDC mem = g_scrBackDc;
+        int barH = Dp(42);
+        FillRect(mem, &rc, g_brushBg ? g_brushBg : g_brushCard);
+        // 画面区：工具栏以下全部客户区，直接铺画面，不留卡片边距
+        RECT imgRc{0, barH, rc.right, rc.bottom};
+        FillRect(mem, &imgRc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+
         bool haveFrame = false;
         {
             std::lock_guard<std::mutex> lk(g_scrMu);
             if (g_scrBmp) {
-                HDC fdc = CreateCompatibleDC(mem);
-                HGDIOBJ oldF = SelectObject(fdc, g_scrBmp);
                 BITMAP bm{};
                 GetObjectW(g_scrBmp, sizeof(bm), &bm);
                 int w = bm.bmWidth, hh = bm.bmHeight;
-                if (w > 0 && hh > 0) {
-                    double sx = (double)(imgRc.right - imgRc.left) / w;
-                    double sy = (double)(imgRc.bottom - imgRc.top) / hh;
-                    double sc = (std::min)(sx, sy);
-                    int dw = (int)(w * sc), dh = (int)(hh * sc);
-                    int ox = imgRc.left + ((imgRc.right - imgRc.left) - dw) / 2;
-                    int oy = imgRc.top + ((imgRc.bottom - imgRc.top) - dh) / 2;
-                    // 记录画面实际绘制区域，供键鼠坐标归一化映射使用
+                int areaW = imgRc.right - imgRc.left;
+                int areaH = imgRc.bottom - imgRc.top;
+                if (w > 0 && hh > 0 && areaW > 0 && areaH > 0) {
+                    // 窗口高度已按画面比例自动对齐时 sx≈sy，画面正好铺满；
+                    // 用户最大化等异常比例下退化为等比居中（不拉伸变形）。
+                    double sx = (double)areaW / w;
+                    double sy = (double)areaH / hh;
+                    double sc = sx < sy ? sx : sy;
+                    int dw = (int)(w * sc + 0.5), dh = (int)(hh * sc + 0.5);
+                    int ox = imgRc.left + (areaW - dw) / 2;
+                    int oy = imgRc.top + (areaH - dh) / 2;
                     g_scrImgRect = {ox, oy, ox + dw, oy + dh};
+                    HDC fdc = CreateCompatibleDC(mem);
+                    HGDIOBJ oldF = SelectObject(fdc, g_scrBmp);
                     SetStretchBltMode(mem, HALFTONE);
                     SetBrushOrgEx(mem, 0, 0, nullptr);
                     StretchBlt(mem, ox, oy, dw, dh, fdc, 0, 0, w, hh, SRCCOPY);
+                    SelectObject(fdc, oldF);
+                    DeleteDC(fdc);
                     haveFrame = true;
                 }
-                SelectObject(fdc, oldF);
-                DeleteDC(fdc);
             }
         }
         if (!haveFrame) {
@@ -214,10 +359,37 @@ LRESULT CALLBACK ScreenProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             DrawTextW(mem, L"等待画面…", -1, &imgRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, oldBmp);
-        DeleteObject(bmp);
-        DeleteDC(mem);
         EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_APP_FRAME: {
+        // 网络线程投递的新帧：此时才解码（旧帧被覆盖直接丢弃），再刷新画面
+        std::string jpeg;
+        {
+            std::lock_guard<std::mutex> lk(g_scrFrameMu);
+            jpeg.swap(g_scrPendingJpeg);
+            g_scrFramePosted = false;
+        }
+        if (!jpeg.empty()) {
+            HBITMAP bmp = DecodeJpegBmp(jpeg);
+            if (bmp) {
+                BITMAP bm{};
+                GetObjectW(bmp, sizeof(bm), &bm);
+                bool sizeChanged = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_scrMu);
+                    if (g_scrBmp) DeleteObject(g_scrBmp);
+                    g_scrBmp = bmp;
+                    if (g_scrFrameW != bm.bmWidth || g_scrFrameH != bm.bmHeight) {
+                        g_scrFrameW = bm.bmWidth;
+                        g_scrFrameH = bm.bmHeight;
+                        sizeChanged = true;
+                    }
+                }
+                if (sizeChanged) FitWindowToFrame(h);
+                InvalidateRect(h, nullptr, FALSE);
+            }
+        }
         return 0;
     }
     case WM_TIMER:
@@ -228,31 +400,37 @@ LRESULT CALLBACK ScreenProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_COMMAND: {
         int id = LOWORD(wp);
-        if (id == 3211 || id == 3212) {
-            bool ctrl = SendDlgItemMessageW(h, 3211, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            bool block = SendDlgItemMessageW(h, 3212, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            if (id == 3211) {
-                g_scrControl.store(ctrl);
-                if (!ctrl) {
-                    g_scrBlock.store(false);
-                    SendDlgItemMessageW(h, 3212, BM_SETCHECK, BST_UNCHECKED, 0);
-                    g_pendMove = false;
-                }
-            } else {
-                if (!g_scrControl.load()) {   // 未接管时屏蔽不可用
-                    SendDlgItemMessageW(h, 3212, BM_SETCHECK, BST_UNCHECKED, 0);
-                    return 0;
-                }
-                g_scrBlock.store(block);
+        if (id == 3211) {
+            bool now = !g_scrControl.load();
+            g_scrControl.store(now);
+            if (!now) {
+                g_scrBlock.store(false);
+                g_pendMove = false;
             }
+            EnableWindow(GetDlgItem(h, 3212), now ? TRUE : FALSE);
+            InvalidateRect(GetDlgItem(h, 3211), nullptr, FALSE);
+            InvalidateRect(GetDlgItem(h, 3212), nullptr, FALSE);
             ApplyInputConfig();
-            if (!g_scrControl.load())
+            if (!now)
                 LogW(L"[屏幕] 键鼠控制已关闭。");
             else if (!g_scrBlock.load())
                 LogW(L"[屏幕] 键鼠控制已开启（不拦截远端本地输入）。");
             else
                 LogW(L"[屏幕] 键鼠控制已开启并屏蔽远端本地键鼠；远端可按 Ctrl+Alt+Shift+Q 紧急解锁。");
-            SetFocus(h);   // 把焦点还给屏幕窗口，保证键盘事件继续下发
+            SetFocus(h);
+            return 0;
+        }
+        if (id == 3212) {
+            if (!g_scrControl.load()) return 0;
+            g_scrBlock.store(!g_scrBlock.load());
+            InvalidateRect(GetDlgItem(h, 3211), nullptr, FALSE);
+            InvalidateRect(GetDlgItem(h, 3212), nullptr, FALSE);
+            ApplyInputConfig();
+            if (!g_scrBlock.load())
+                LogW(L"[屏幕] 键鼠控制已开启（不拦截远端本地输入）。");
+            else
+                LogW(L"[屏幕] 键鼠控制已开启并屏蔽远端本地键鼠；远端可按 Ctrl+Alt+Shift+Q 紧急解锁。");
+            SetFocus(h);
             return 0;
         }
         return 0;
@@ -340,10 +518,17 @@ LRESULT CALLBACK ScreenProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         g_scrBlock.store(false);
         g_pendMove = false;
         g_lastX = g_lastY = 0xFFFF;
+        ReleaseBackBuffer();
+        {
+            std::lock_guard<std::mutex> lk(g_scrFrameMu);
+            g_scrPendingJpeg.clear();
+            g_scrFramePosted = false;
+        }
         {
             std::lock_guard<std::mutex> lk(g_scrMu);
             g_scrImgRect = {0, 0, 0, 0};
             if (g_scrBmp) { DeleteObject(g_scrBmp); g_scrBmp = nullptr; }
+            g_scrFrameW = g_scrFrameH = 0;
             g_scrWnd = nullptr;
             g_scrIp.clear();
             g_scrConn.reset();
@@ -394,8 +579,8 @@ void OpenScreenFor(const std::string& ip) {
     g_lastX = g_lastY = 0xFFFF;
     HWND hw = CreateWindowExW(WS_EX_TOPMOST, L"IceFloeScreen",
         (L"IceFloe - 屏幕监视 " + Utf8ToWide(ip)).c_str(),
-        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, Dp(960), Dp(600),
-        g_main, nullptr, g_inst, nullptr);
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
+        Dp(960), Dp(600), g_main, nullptr, g_inst, nullptr);
     {
         std::lock_guard<std::mutex> lk(g_scrMu);
         g_scrWnd = hw;

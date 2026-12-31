@@ -237,6 +237,7 @@ extern std::atomic<bool> g_roomMuted;
 extern std::atomic<bool> g_running;
 extern std::atomic<int> g_screenInterval;
 extern std::atomic<int> g_screenMaxW;
+extern std::atomic<int> g_screenMaxH;
 extern std::mutex g_screenMu;
 extern std::atomic<bool> g_screenOn;
 extern std::atomic<int> g_screenQuality;

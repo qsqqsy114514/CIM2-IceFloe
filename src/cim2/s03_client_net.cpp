@@ -179,39 +179,6 @@ bool RequireClient(const std::shared_ptr<ClientConn>& c) {
 // ---------------------------------------------------------------------------
 // 屏幕帧
 // ---------------------------------------------------------------------------
-static HBITMAP DecodeJpeg(const std::string& data) {
-    if (data.empty()) return nullptr;
-    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, data.size());
-    if (!hg) return nullptr;
-    void* p = GlobalLock(hg);
-    if (!p) { GlobalFree(hg); return nullptr; }
-    std::memcpy(p, data.data(), data.size());
-    GlobalUnlock(hg);
-
-    IStream* stm = nullptr;
-    if (FAILED(CreateStreamOnHGlobal(hg, TRUE, &stm))) {
-        GlobalFree(hg);
-        return nullptr;
-    }
-    HBITMAP bmp = nullptr;
-    {
-        Gdiplus::Bitmap img(stm, FALSE);
-        if (img.GetLastStatus() == Gdiplus::Ok)
-            img.GetHBITMAP(Gdiplus::Color(0, 0, 0), &bmp);
-    }
-    stm->Release();
-    return bmp;
-}
-
-static void PostFrame(HBITMAP bmp) {
-    {
-        std::lock_guard<std::mutex> lk(g_frameMu);
-        if (g_frameBmp) DeleteObject(g_frameBmp);
-        g_frameBmp = bmp;
-    }
-    if (g_screenWnd) PostMessageW(g_screenWnd, WM_APP_FRAME, 0, 0);
-}
-
 // ---------------------------------------------------------------------------
 // 下载落盘
 // ---------------------------------------------------------------------------
@@ -471,8 +438,11 @@ static void ClientThread(std::shared_ptr<ClientConn> c) {
             PostMessageW(g_main, WM_APP_FILE_RES, 0, 0);
             break;
         case MSG_SCREEN_FRAME: {
-            HBITMAP bmp = DecodeJpeg(payload);
-            if (bmp) PostFrame(bmp);
+            // 只把最新 JPEG 交给屏幕窗口（解码在 UI 线程做），收包线程不被解码卡住
+            {
+                int idx = IndexOfClient(c);
+                if (idx >= 0 && idx == g_screenClientId) QueueScreenFrame(payload);
+            }
             break;
         }
         case MSG_PROC_RESP: {

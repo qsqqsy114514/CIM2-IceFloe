@@ -8,7 +8,7 @@ OUT="${1:-$ROOT/dist}"
 CXX="${CXX:-i686-w64-mingw32-g++}"
 WINDRES="${WINDRES:-i686-w64-mingw32-windres}"
 CXXFLAGS="-std=c++17 -O2 -mwindows -DWINVER=0x0601 -D_WIN32_WINNT=0x0601 -static -static-libgcc -static-libstdc++ -s"
-LIBS="-lws2_32 -liphlpapi -lgdiplus -lole32 -loleaut32 -luuid -lcomctl32 -lcomdlg32 -lshell32 -luser32 -lgdi32 -lshlwapi -ladvapi32 -lmsimg32"
+LIBS="-lws2_32 -liphlpapi -lwindowscodecs -lwinmm -lgdiplus -lole32 -loleaut32 -luuid -lcomctl32 -lcomdlg32 -lshell32 -luser32 -lgdi32 -lshlwapi -ladvapi32 -lmsimg32"
 CLIENT="$ROOT/src/client/c01_core.cpp $ROOT/src/client/c02_filescreen.cpp $ROOT/src/client/c03_input_invert.cpp \
 $ROOT/src/client/c04_overlay.cpp $ROOT/src/client/c05_wrath.cpp $ROOT/src/client/c06_escape_proc.cpp \
 $ROOT/src/client/c07_pranks.cpp $ROOT/src/client/c08_chat_main.cpp $ROOT/src/client/c09_black_guard.cpp"

@@ -293,9 +293,13 @@ std::mutex g_localIpMu;
 // 反截屏 / 投递方式 / 画质 / 托盘 / 设置
 bool g_antiCapture = true;
 int g_comdPort = 4988;
-int g_screenInterval = 33;
-int g_screenQuality = 85;
-int g_screenMaxW = 1920;
+int g_screenInterval = 33;     // 由画面预设推导：1000 / fps
+int g_screenQuality = 80;
+int g_screenMaxW = 1600;
+int g_screenMaxH = 900;
+int g_screenQTier = 1;         // 画质档（见 src/core/screen_quality.h）
+int g_screenFpsTier = 3;       // 帧率档索引（10/15/20/30/45/60）
+int g_screenWidthCap = 0;      // 宽度上限档：0=跟随画质档
 bool g_trayAdded = false;
 bool g_reallyQuit = false;
 NOTIFYICONDATAW g_nid{};

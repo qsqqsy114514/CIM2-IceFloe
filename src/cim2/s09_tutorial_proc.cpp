@@ -25,6 +25,7 @@
 //
 
 #include "cim2_app.h"
+#include "src/core/screen_quality.h"
 
 // 新手教程（仅本机首次启动服务端时出现，可随时跳过）
 // ---------------------------------------------------------------------------
@@ -1110,100 +1111,105 @@ void OpenSettingsWindow() {
 }
 
 // ---------------------------------------------------------------------------
-// 屏幕画质设置
+// 屏幕画质设置（预设档：画质 / 帧率 / 宽度上限，像游戏画质选项一样选档即用）
 // ---------------------------------------------------------------------------
 static void ApplyScrSettings(HWND h) {
-    g_screenInterval = GetDlgInt(h, IDC_SCR_FPS, 33);
-    if (g_screenInterval < 10) g_screenInterval = 10;
-    if (g_screenInterval > 5000) g_screenInterval = 5000;
-    g_screenQuality = GetDlgInt(h, IDC_SCR_QUAL, 85);
-    if (g_screenQuality < 10) g_screenQuality = 10;
-    if (g_screenQuality > 95) g_screenQuality = 95;
-    g_screenMaxW = GetDlgInt(h, IDC_SCR_MAXW, 1920);
-    if (g_screenMaxW < 320) g_screenMaxW = 320;
-    if (g_screenMaxW > 4096) g_screenMaxW = 4096;
+    int n = 0;
+    const cim::ScrQualityTier* qt = cim::ScrQualityTiers(n);
+    int qti = (int)SendDlgItemMessageW(h, IDC_SCR_QUAL, CB_GETCURSEL, 0, 0);
+    if (qti < 0 || qti >= n) qti = 1;
+    const int* fps = cim::ScrFpsTiers(n);
+    int fti = (int)SendDlgItemMessageW(h, IDC_SCR_FPS, CB_GETCURSEL, 0, 0);
+    if (fti < 0 || fti >= n) fti = 3;
+    const int* caps = cim::ScrWidthCaps(n);
+    int wi = (int)SendDlgItemMessageW(h, IDC_SCR_MAXW, CB_GETCURSEL, 0, 0);
+    if (wi < 0 || wi >= n) wi = 0;
+
+    g_screenQTier = qti;
+    g_screenFpsTier = fti;
+    g_screenWidthCap = caps[wi];
+    g_screenInterval = 1000 / fps[fti];
+    cim::ScrResolve(qti, caps[wi], g_screenMaxW, g_screenMaxH, g_screenQuality);
+
     auto c = GetClient(g_screenClientId);
     if (c && c->alive.load()) {
         std::string payload;
         PutU32(payload, (uint32_t)g_screenInterval);
         PutU32(payload, (uint32_t)g_screenQuality);
         PutU32(payload, (uint32_t)g_screenMaxW);
+        PutU32(payload, (uint32_t)g_screenMaxH);
         SendTo(c, MSG_SCREEN_START, payload.data(), payload.size());
     }
-    PostLog("\r\n[画质] 已应用: 间隔=" + std::to_string(g_screenInterval) +
-            "ms 质量=" + std::to_string(g_screenQuality) +
-            " 最大宽=" + std::to_string(g_screenMaxW) + "\r\n", false);
-}
-
-static void SetScrSettingsFields(HWND h, int interval, int quality, int maxW) {
-    wchar_t b[32];
-    wsprintfW(b, L"%d", interval);
-    SetWindowTextW(GetDlgItem(h, IDC_SCR_FPS), b);
-    wsprintfW(b, L"%d", quality);
-    SetWindowTextW(GetDlgItem(h, IDC_SCR_QUAL), b);
-    wsprintfW(b, L"%d", maxW);
-    SetWindowTextW(GetDlgItem(h, IDC_SCR_MAXW), b);
+    wchar_t msg[300];
+    wsprintfW(msg, L"\r\n[画质] 已应用：%s · %d fps · 最大 %d×%d\r\n",
+              qt[qti].label, fps[fti], g_screenMaxW, g_screenMaxH);
+    PostLog(WideToUtf8(msg), false);
 }
 
 static LRESULT CALLBACK ScrSettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
-        int m = Dp(16), y = Dp(16), lh = Dp(26);
-        struct { const wchar_t* label; int id; } rows[] = {
-            {L"间隔(毫秒，越小越流畅):", IDC_SCR_FPS},
-            {L"JPEG 质量(10-95):", IDC_SCR_QUAL},
-            {L"最大宽度(像素):", IDC_SCR_MAXW}
-        };
-        wchar_t initb[3][16];
-        wsprintfW(initb[0], L"%d", g_screenInterval);
-        wsprintfW(initb[1], L"%d", g_screenQuality);
-        wsprintfW(initb[2], L"%d", g_screenMaxW);
-        for (int i = 0; i < 3; ++i) {
-            HWND l = CreateWindowExW(0, L"STATIC", rows[i].label,
-                WS_CHILD | WS_VISIBLE, m, y + Dp(4), Dp(190), lh, h,
-                nullptr, g_inst, nullptr);
-            HWND e = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", initb[i],
-                WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL,
-                m + Dp(196), y, Dp(90), Dp(26), h,
-                (HMENU)(INT_PTR)rows[i].id, g_inst, nullptr);
-            SendMessageW(l, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-            SendMessageW(e, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-            y += Dp(36);
+        int m = Dp(16), y = Dp(18), lh = Dp(24);
+        int nq = 0, nf = 0, nw = 0;
+        const cim::ScrQualityTier* qt = cim::ScrQualityTiers(nq);
+        const int* fps = cim::ScrFpsTiers(nf);
+        const int* caps = cim::ScrWidthCaps(nw);
+
+        HWND l1 = CreateWindowExW(0, L"STATIC", L"画质预设：", WS_CHILD | WS_VISIBLE,
+                                  m, y + Dp(4), Dp(90), lh, h, nullptr, g_inst, nullptr);
+        HWND c1 = CreateWindowExW(0, L"COMBOBOX", L"",
+            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+            m + Dp(96), y, Dp(340), Dp(200), h, (HMENU)(INT_PTR)IDC_SCR_QUAL, g_inst, nullptr);
+        for (int i = 0; i < nq; ++i) SendMessageW(c1, CB_ADDSTRING, 0, (LPARAM)qt[i].label);
+        SendMessageW(c1, CB_SETCURSEL, (g_screenQTier >= 0 && g_screenQTier < nq) ? g_screenQTier : 1, 0);
+        y += Dp(40);
+
+        HWND l2 = CreateWindowExW(0, L"STATIC", L"帧率预设：", WS_CHILD | WS_VISIBLE,
+                                  m, y + Dp(4), Dp(90), lh, h, nullptr, g_inst, nullptr);
+        HWND c2 = CreateWindowExW(0, L"COMBOBOX", L"",
+            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+            m + Dp(96), y, Dp(140), Dp(200), h, (HMENU)(INT_PTR)IDC_SCR_FPS, g_inst, nullptr);
+        for (int i = 0; i < nf; ++i) {
+            wchar_t b[32];
+            wsprintfW(b, L"%d fps", fps[i]);
+            SendMessageW(c2, CB_ADDSTRING, 0, (LPARAM)b);
         }
-        y += Dp(8);
-        HWND l0 = CreateWindowExW(0, L"STATIC", L"预设：",
-            WS_CHILD | WS_VISIBLE, m, y + Dp(4), Dp(60), lh, h, nullptr, g_inst, nullptr);
-        SendMessageW(l0, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-        struct { int id; const wchar_t* t; int iv, qv, wv; } presets[] = {
-            {IDC_SCR_PRESET_FLU, L"低(1280·8fps)", 125, 50, 1280},
-            {IDC_SCR_PRESET_BAL, L"中(1600·15fps)", 66, 65, 1600},
-            {IDC_SCR_PRESET_HD,  L"高(1080p·30fps)", 33, 85, 1920}
-        };
-        int px = m + Dp(64);
-        for (auto& p : presets) {
-            HWND b = CreateWindowExW(0, L"BUTTON", p.t,
-                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, px, y, Dp(148), Dp(30), h,
-                (HMENU)(INT_PTR)p.id, g_inst, nullptr);
-            SendMessageW(b, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-            px += Dp(156);
+        SendMessageW(c2, CB_SETCURSEL, (g_screenFpsTier >= 0 && g_screenFpsTier < nf) ? g_screenFpsTier : 3, 0);
+        y += Dp(40);
+
+        HWND l3 = CreateWindowExW(0, L"STATIC", L"画面宽度：", WS_CHILD | WS_VISIBLE,
+                                  m, y + Dp(4), Dp(90), lh, h, nullptr, g_inst, nullptr);
+        HWND c3 = CreateWindowExW(0, L"COMBOBOX", L"",
+            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+            m + Dp(96), y, Dp(160), Dp(200), h, (HMENU)(INT_PTR)IDC_SCR_MAXW, g_inst, nullptr);
+        for (int i = 0; i < nw; ++i) {
+            wchar_t b[48];
+            if (caps[i] == 0) lstrcpynW(b, L"跟随画质档", 48);
+            else wsprintfW(b, L"%d 像素", caps[i]);
+            SendMessageW(c3, CB_ADDSTRING, 0, (LPARAM)b);
         }
+        int wsel = 0;
+        for (int i = 0; i < nw; ++i) if (caps[i] == g_screenWidthCap) { wsel = i; break; }
+        SendMessageW(c3, CB_SETCURSEL, wsel, 0);
+        y += Dp(40);
+
+        HWND hint = CreateWindowExW(0, L"STATIC", L"监视窗口高度会按画面比例自动调整，画面铺满窗口、不留黑边",
+                                    WS_CHILD | WS_VISIBLE, m, y, Dp(430), lh, h, nullptr, g_inst, nullptr);
         y += Dp(44);
+
         HWND apply = CreateWindowExW(0, L"BUTTON", L"应用",
-            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, m, y, Dp(120), Dp(36), h,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, m, y, Dp(120), Dp(34), h,
             (HMENU)(INT_PTR)IDC_SCR_APPLY, g_inst, nullptr);
         HWND close = CreateWindowExW(0, L"BUTTON", L"关闭",
-            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, m + Dp(136), y, Dp(120), Dp(36), h,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, m + Dp(136), y, Dp(120), Dp(34), h,
             (HMENU)(INT_PTR)IDC_SCR_PCLOSE, g_inst, nullptr);
-        SendMessageW(apply, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-        SendMessageW(close, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-        // 预设数据通过窗口属性保存
-        SetPropW(h, L"pflu", (HANDLE)1);
+        HWND kids[] = {l1, c1, l2, c2, l3, c3, hint, apply, close};
+        for (HWND k : kids) SendMessageW(k, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
         EnableDarkTitleBar(h);
         ApplyAntiCapture(h);
         return 0;
     }
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLOREDIT: {
+    case WM_CTLCOLORSTATIC: {
         HDC dc = (HDC)wp;
         SetTextColor(dc, kText);
         SetBkColor(dc, kPanel2);
@@ -1214,10 +1220,7 @@ static LRESULT CALLBACK ScrSettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) 
         return TRUE;
     case WM_COMMAND: {
         int id = LOWORD(wp);
-        if (id == IDC_SCR_PRESET_FLU) SetScrSettingsFields(h, 125, 50, 1280);
-        else if (id == IDC_SCR_PRESET_BAL) SetScrSettingsFields(h, 66, 65, 1600);
-        else if (id == IDC_SCR_PRESET_HD) SetScrSettingsFields(h, 33, 85, 1920);
-        else if (id == IDC_SCR_APPLY) ApplyScrSettings(h);
+        if (id == IDC_SCR_APPLY) ApplyScrSettings(h);
         else if (id == IDC_SCR_PCLOSE || id == IDCANCEL) DestroyWindow(h);
         return 0;
     }

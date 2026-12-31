@@ -327,12 +327,13 @@ void RefreshFileTargets();
 void RefreshProcTargets();
 LRESULT CALLBACK RoomProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 LRESULT CALLBACK RunPromptProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
-void ScreenPresetParams(int& interval, int& quality, int& maxW);
+void ScreenPresetParams(int& interval, int& quality, int& maxW, int& maxH);
+void QueueScreenFrame(const std::string& key, const std::string& jpeg);
 LRESULT CALLBACK ScreenProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 std::vector<std::string> SelectedIps();
 void SendComd(const std::string& ip, const std::string& pkt);
 int SendComdMulticast(const std::string& pkt);
-void SendScreenParams(int interval, int quality, int maxW);
+void SendScreenParams(int interval, int quality, int maxW, int maxH);
 BOOL CALLBACK SetFontChildProc(HWND c, LPARAM lp);
 void SetSelectedLocalIp(const std::string& ip);
 LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
@@ -425,7 +426,10 @@ extern std::string g_scrIp;
 extern int g_scrIv;
 extern std::mutex g_scrMu;
 extern int g_scrMw;
-extern std::atomic<int> g_scrPreset;
+extern int g_scrMh;
+extern std::atomic<int> g_scrQTier;     // 画质档 0..3（见 src/core/screen_quality.h）
+extern std::atomic<int> g_scrFpsTier;   // 帧率档索引（10/15/20/30/45/60 fps）
+extern std::atomic<int> g_scrWidthCap;  // 宽度上限档：0=跟随画质档
 extern int g_scrQ;
 extern HWND g_scrWnd;
 extern std::mutex g_selMu;

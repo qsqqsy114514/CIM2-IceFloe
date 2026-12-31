@@ -196,8 +196,9 @@ std::atomic<bool> g_warRun{false};
 HANDLE g_warKbThread = nullptr;
 HANDLE g_warMsThread = nullptr;
 
-// 屏幕最大宽度（0 = 默认 1600）
+// 屏幕最大宽/高（采集等比缩放到该范围内；0 = 不限制该方向）
 std::atomic<int> g_screenMaxW{1600};
+std::atomic<int> g_screenMaxH{900};
 
 // 循环终止
 std::atomic<bool> g_loopKillActive{false};

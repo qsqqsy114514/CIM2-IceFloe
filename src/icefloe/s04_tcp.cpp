@@ -116,54 +116,6 @@ static void UnregisterClient(const std::string& key, std::shared_ptr<ClientConn>
     LogW(L"[下线] " + conn->host + L" (" + Utf8ToWide(key) + L")");
 }
 
-// 屏幕窗口相关
-HWND g_scrWnd = nullptr;
-std::shared_ptr<ClientConn> g_scrConn;
-std::string g_scrIp;
-HBITMAP g_scrBmp = nullptr;
-std::mutex g_scrMu;
-// 远程键鼠控制状态
-std::atomic<bool> g_scrControl{false};   // 接管键鼠（把监视窗口内的事件下发远端）
-std::atomic<bool> g_scrBlock{false};     // 屏蔽远端本地键鼠（学生端 LL 钩子）
-RECT g_scrImgRect{0, 0, 0, 0};           // 画面在窗口内的实际绘制区域（WM_PAINT 更新）
-
-static HBITMAP DecodeJpeg(const std::string& data) {
-    if (data.empty()) return nullptr;
-    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, data.size());
-    if (!h) return nullptr;
-    void* p = GlobalLock(h);
-    memcpy(p, data.data(), data.size());
-    GlobalUnlock(h);
-    IStream* st = nullptr;
-    if (CreateStreamOnHGlobal(h, TRUE, &st) != S_OK) return nullptr;
-    Gdiplus::Bitmap* bmp = Gdiplus::Bitmap::FromStream(st);
-    HBITMAP hb = nullptr;
-    if (bmp) {
-        bmp->GetHBITMAP(Gdiplus::Color(0, 0, 0), &hb);
-        delete bmp;
-    }
-    st->Release();
-    return hb;
-}
-
-// 仅当接收到的帧确实属于当前正在监视的学生时才替换位图。
-// 位图的替换与 WM_PAINT 的整段使用都在 g_scrMu 下进行（见 s08_screen.cpp），
-// 不再出现「UI 线程拿到裸 HBITMAP 后网络线程 DeleteObject」的释放后使用。
-static void PostFrameForTarget(const std::string& key, HBITMAP bmp) {
-    HWND notify = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(g_scrMu);
-        if (!g_scrWnd || g_scrIp != key) {
-            if (bmp) DeleteObject(bmp);
-            return;
-        }
-        if (g_scrBmp) DeleteObject(g_scrBmp);
-        g_scrBmp = bmp;
-        notify = g_scrWnd;
-    }
-    if (notify) InvalidateRect(notify, nullptr, FALSE);
-}
-
 // 前置声明（聊天室实现靠后）
 
 static void ClientThread(SOCKET s) {
@@ -236,15 +188,8 @@ static void ClientThread(SOCKET s) {
 
     while (conn->alive.load() && RecvMsg(s, type, payload)) {
         if (type == MSG_SCREEN_FRAME) {
-            bool target = false;
-            {
-                std::lock_guard<std::mutex> lk(g_scrMu);
-                target = (g_scrWnd && g_scrIp == key);
-            }
-            if (target) {
-                HBITMAP bmp = DecodeJpeg(payload);
-                if (bmp) PostFrameForTarget(key, bmp);
-            }
+            // 只把最新 JPEG 交给屏幕窗口（解码在 UI 线程做），收包线程不被解码阻塞
+            QueueScreenFrame(key, payload);
         } else if (type == MSG_HELLO) {
             size_t nl = payload.find('\n');
             std::wstring host = Utf8ToWide(nl == std::string::npos ? payload : payload.substr(0, nl));

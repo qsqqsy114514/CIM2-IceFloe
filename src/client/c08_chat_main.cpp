@@ -660,6 +660,12 @@ static void NetworkThread() {
                     int maxW = (int)GetU32(payload, 8);
                     if (maxW >= 320) g_screenMaxW.store(maxW);
                 }
+                if (payload.size() >= 16) {
+                    int maxH = (int)GetU32(payload, 12);
+                    if (maxH >= 180) g_screenMaxH.store(maxH);
+                } else {
+                    g_screenMaxH.store(0);   // 旧版参数：只限宽
+                }
                 StartScreenThread();
                 break;
             }
