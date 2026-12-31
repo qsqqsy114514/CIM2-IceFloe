@@ -31,7 +31,7 @@
 - **BroadcastCtrl.dll v2**（内嵌于 `CIM2/assets/`、`IceFloe/assets/`，经 `res_client.rc` 打进客户端）：
   彻底不再模拟点击极域广播窗口自带的 1004「全屏 / 还原」按钮，窗口化 / 全屏化由 DLL 自主改样式 + `SetWindowPos` 完成；
   内容子窗口按归一化布局等比缩放（主画面 16:9 居中适配）；MinHook 拦截应用把窗口拉回全屏 / 置顶；
-  独立线程 `WH_KEYBOARD_LL` 处理 Esc 切换；系统菜单新增 5 项；注册消息 `BroadcastCtrl.Toggle`（1/2/0）；
+  独立线程 `WH_KEYBOARD_LL` 处理 Esc 切换；右键系统菜单精简为 全屏化 / 窗口化 / 销毁窗口；注册消息 `BroadcastCtrl.Toggle`（1/2/0）；
   新增注册消息 `BroadcastCtrl.Unload`（返回 `0x1234`），修复 Esc 触发低级钩子后模块被 pin、`FreeLibrary` 不触发 `DETACH` 导致「恢复广播控制」不生效的问题。
 - **幻灵攻击 / 恶搞窗口清理 + 参数内置**：去掉窗口标题、`参数:` 标签与参数输入框及多余提示，只保留「时长(秒)」；
   参数由服务端按类型内置（冻结 / 塞满 = 30，其余默认 30）；`MSG_PRANK` 协议不变。

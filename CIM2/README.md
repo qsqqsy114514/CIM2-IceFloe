@@ -121,7 +121,7 @@
   对进程内全部窗口立即解除。该档需 Windows 10 2004 (build 19041) 及以上。
 - **广播窗口控制（BroadcastCtrl.dll v2）**：不再模拟点击极域自带的 1004 按钮；
   接管后自主窗口化（`WS_OVERLAPPEDWINDOW` + 非置顶）、内容子窗口按归一化布局 16:9 居中适配、
-  MinHook 拦截应用回弹、独立线程 `WH_KEYBOARD_LL` 处理 Esc 切换、右键系统菜单 5 项；
+  MinHook 拦截应用回弹、独立线程 `WH_KEYBOARD_LL` 处理 Esc 切换、右键系统菜单（全屏化 / 窗口化 / 销毁窗口）；
   注册消息 `BroadcastCtrl.Toggle`（1=窗口化 / 2=全屏 / 0=未接管）与 `BroadcastCtrl.Unload`（清理并返回 `0x1234`）。
 - **黑屏窗口化（`src/client/c09_black_guard.cpp`）**：黑屏窗口改为可拖动 / 缩放的普通窗口，
   Esc 在窗口化与全屏置顶间切换；内容子窗口随客户区缩放；`ESC_RESTORE_BLACKSCREEN` 恢复全屏置顶。
